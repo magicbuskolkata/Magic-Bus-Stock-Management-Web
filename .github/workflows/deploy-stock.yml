@@ -1,0 +1,103 @@
+name: Deploy Standalone Magic Bus Stock Management System to GitHub Pages
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: stock-pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    outputs:
+      pages_enabled: ${{ steps.check_pages.outputs.enabled }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v5
+        with:
+          node-version: '24'
+          package-manager-cache: false
+
+      - name: Install dependencies
+        run: |
+          if [ -f package-lock.json ] || [ -f npm-shrinkwrap.json ]; then
+            npm ci
+          else
+            npm install --no-audit --no-fund
+          fi
+
+      - name: Run Stock Security, Apps Script & Engine Tests
+        run: npx --yes tsx --test src/utils/*.test.ts server/stockSheetSync.test.ts server/auth.test.ts server/geminiRetry.test.ts
+
+      - name: TypeScript typecheck
+        run: npm run lint
+
+      - name: Build Standalone Stock Management bundle ONLY (no Budget code or private IDs)
+        env:
+          VITE_BACKEND_MODE: gas
+          VITE_BASE_PATH: ${{ vars.VITE_BASE_PATH || '/Magic-Bus-Stock-Management/' }}
+          VITE_STOCK_GAS_URL: ${{ vars.VITE_STOCK_GAS_URL || '' }}
+          VITE_GOOGLE_OAUTH_CLIENT_ID: ${{ vars.VITE_GOOGLE_OAUTH_CLIENT_ID || '' }}
+        run: npm run build
+
+      - name: Verify Standalone Stock artifact excludes private IDs, secrets, and Budget code
+        run: |
+          if grep -rnE "16UoxX3x2w8dfgNYvKt5UHyl7U1aT8b6nXtMMQd_o-UA|1FWGj9sxWXLRKD-5Ywio7Ml3-CjLrwdJA|1rlwOv7_PAy00S345j_5Ma-ASjY3NEslJ|STOCK_GAS_SHARED_SECRET|GEMINI_API_KEY|BudgetWorkspace|Budget_Code|budgetDatabaseFolderId|portalStore|PlatformHomeView" dist-stock/; then
+            echo "ERROR: Private spreadsheet/folder ID, secret name, or Budget/Portal code detected inside dist-stock!"
+            exit 1
+          fi
+          if [ -f dist-stock/config.js ]; then
+            echo "ERROR: Legacy config.js must not be present in dist-stock!"
+            exit 1
+          fi
+
+      - name: Check if GitHub Pages is enabled
+        id: check_pages
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          STATUS=$(curl -sS -o /dev/null -w "%{http_code}" \
+            -H "Authorization: Bearer ${GH_TOKEN}" \
+            -H "Accept: application/vnd.github+json" \
+            -H "X-GitHub-Api-Version: 2022-11-28" \
+            "${GITHUB_API_URL}/repos/${GITHUB_REPOSITORY}/pages")
+          if [ "$STATUS" = "404" ]; then
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            echo "::warning::GitHub Pages is not enabled for ${GITHUB_REPOSITORY}. Build, tests, and leak checks passed, and Pages deployment was skipped. Enable Settings > Pages > Build and deployment > Source: GitHub Actions."
+          else
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Configure GitHub Pages
+        if: steps.check_pages.outputs.enabled == 'true'
+        uses: actions/configure-pages@v6
+
+      - name: Upload Standalone Stock GitHub Pages artifact
+        if: steps.check_pages.outputs.enabled == 'true'
+        uses: actions/upload-pages-artifact@v5
+        with:
+          path: ./dist-stock
+
+  deploy:
+    if: needs.build.outputs.pages_enabled == 'true'
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    runs-on: ubuntu-latest
+    needs: build
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v5

@@ -1,0 +1,1208 @@
+import { lazy, Suspense, useCallback, useEffect, useState } from 'react';
+import {
+  AlertCircle,
+  ArrowDownLeft,
+  ArrowLeftRight,
+  ArrowUpRight,
+  BarChart3,
+  BookOpenCheck,
+  Briefcase,
+  CheckCircle2,
+  ChevronLeft,
+  ChevronRight,
+  FileArchive,
+  FolderKanban,
+  Home,
+  Layers,
+  LayoutDashboard,
+  LogOut,
+  MapPin,
+  Menu,
+  Package,
+  PackagePlus,
+  RefreshCw,
+  Settings,
+  Tags,
+  User,
+  Users,
+  X,
+} from 'lucide-react';
+import type { OperatorIdentity, StockDatabase } from '../types/inventory';
+import {
+  ApiError,
+  getGasSessionToken,
+  apiRequest,
+  getStockStorageMode,
+} from '../utils/apiClient';
+import {
+  getGasConfig,
+  hydrateGasConfigFromServer,
+  setGasConfig,
+  testGasWebAppHealth,
+  validateGasWebAppUrl,
+} from '../utils/gasBridge';
+import {
+  connectGoogleWorkspaceForSync,
+  subscribeGoogleSyncAccount,
+  type ConnectedGoogleAccount,
+} from '../utils/googleWorkspaceSync';
+import type { MasterTab } from './MastersView';
+import type { ReportKey } from '../utils/reportBuilders';
+
+const DashboardView = lazy(() =>
+  import('./DashboardView').then((m) => ({ default: m.DashboardView })),
+);
+const MastersView = lazy(() =>
+  import('./MastersView').then((m) => ({ default: m.MastersView })),
+);
+const OpeningStockView = lazy(() =>
+  import('./OpeningStockView').then((m) => ({ default: m.OpeningStockView })),
+);
+const InwardStockView = lazy(() =>
+  import('./InwardStockView').then((m) => ({ default: m.InwardStockView })),
+);
+const OutwardStockView = lazy(() =>
+  import('./OutwardStockView').then((m) => ({ default: m.OutwardStockView })),
+);
+const LocationStockView = lazy(() =>
+  import('./LocationStockView').then((m) => ({ default: m.LocationStockView })),
+);
+const ReportsView = lazy(() =>
+  import('./ReportsView').then((m) => ({ default: m.ReportsView })),
+);
+const DocumentRegisterView = lazy(() =>
+  import('./DocumentRegisterView').then((m) => ({ default: m.DocumentRegisterView })),
+);
+const UsersManagementView = lazy(() =>
+  import('./UsersAndSettingsView').then((m) => ({ default: m.UsersManagementView })),
+);
+const SettingsView = lazy(() =>
+  import('./UsersAndSettingsView').then((m) => ({ default: m.SettingsView })),
+);
+
+export type StockNavKey =
+  | 'dashboard'
+  | 'item-master'
+  | 'variant-master'
+  | 'project-master'
+  | 'category-master'
+  | 'location-master'
+  | 'employee-master'
+  | 'units-master'
+  | 'opening-stock'
+  | 'inwards'
+  | 'outwards'
+  | 'stock-register'
+  | 'location-stock'
+  | 'documents'
+  | 'reports'
+  | 'users'
+  | 'settings';
+
+export const STOCK_NAV_ITEMS: Array<{
+  key: StockNavKey;
+  label: string;
+  group: string;
+  icon: typeof LayoutDashboard;
+}> = [
+  { key: 'dashboard', label: 'Stock Dashboard', group: 'Overview', icon: LayoutDashboard },
+  { key: 'location-stock', label: 'Location Stock', group: 'Overview', icon: MapPin },
+  { key: 'item-master', label: 'Item Master', group: 'Masters', icon: Package },
+  { key: 'variant-master', label: 'Variant Master', group: 'Masters', icon: Layers },
+  { key: 'project-master', label: 'Project Master', group: 'Masters', icon: Briefcase },
+  { key: 'category-master', label: 'Category Master', group: 'Masters', icon: Tags },
+  { key: 'location-master', label: 'Location Master', group: 'Masters', icon: MapPin },
+  { key: 'employee-master', label: 'Employee Master', group: 'Masters', icon: FolderKanban },
+  { key: 'opening-stock', label: 'Opening Stock', group: 'Inventory', icon: PackagePlus },
+  { key: 'inwards', label: 'Inward Stock / GRN', group: 'Inventory', icon: ArrowDownLeft },
+  { key: 'outwards', label: 'Outward Stock / Material Issue', group: 'Inventory', icon: ArrowUpRight },
+  { key: 'stock-register', label: 'Stock Register', group: 'Registers & Audit', icon: BookOpenCheck },
+  { key: 'documents', label: 'Document Register', group: 'Registers & Audit', icon: FileArchive },
+  { key: 'reports', label: 'Reports', group: 'Registers & Audit', icon: BarChart3 },
+  { key: 'users', label: 'User Management', group: 'Administration', icon: Users },
+  { key: 'settings', label: 'Settings', group: 'Administration', icon: Settings },
+];
+
+const MASTER_TAB_MAP: Partial<Record<StockNavKey, MasterTab>> = {
+  'item-master': 'items',
+  'variant-master': 'variants',
+  'project-master': 'projects',
+  'category-master': 'categories',
+  'location-master': 'locations',
+  'employee-master': 'employees',
+  'units-master': 'units',
+};
+
+const REVERSE_MASTER_MAP: Record<MasterTab, StockNavKey> = {
+  items: 'item-master',
+  variants: 'variant-master',
+  projects: 'project-master',
+  categories: 'category-master',
+  locations: 'location-master',
+  employees: 'employee-master',
+  units: 'units-master',
+};
+
+
+interface StockManagementWorkspaceProps {
+  sessionUser: OperatorIdentity;
+  activeSection: StockNavKey;
+  onSelectSection: (section: StockNavKey) => void;
+  onNavigateHome: () => void;
+  onLogout: () => Promise<void>;
+}
+
+export function StockManagementWorkspace({
+  sessionUser,
+  activeSection,
+  onSelectSection,
+  onNavigateHome,
+  onLogout,
+}: StockManagementWorkspaceProps) {
+  const [db, setDb] = useState<StockDatabase | null>(null);
+  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
+  const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [storageMode, setStorageMode] = useState<'express' | 'gas'>('express');
+  const [toast, setToast] = useState<{ id: number; type: 'success' | 'error'; msg: string } | null>(
+    null,
+  );
+  const [variantItemFilter, setVariantItemFilter] = useState('');
+  const [projectFilter, setProjectFilter] = useState('');
+  const [globalSearchQuery, setGlobalSearchQuery] = useState('');
+  const [dashboardSubTab, setDashboardSubTab] = useState<'overview' | 'insights'>('overview');
+  const [outwardNavTarget, setOutwardNavTarget] = useState<{
+    section: 'regular' | 'transfer';
+    query: string;
+  } | null>(null);
+  const [transferTabActive, setTransferTabActive] = useState(false);
+  const [moreModulesOpen, setMoreModulesOpen] = useState(false);
+  const [initialReportKey, setInitialReportKey] = useState<ReportKey | undefined>(undefined);
+  const [signingOut, setSigningOut] = useState(false);
+
+  const handleOpenTransferTab = useCallback(
+    (transferNumber: string) => {
+      setTransferTabActive(true);
+      setOutwardNavTarget({ section: 'transfer', query: transferNumber });
+      onSelectSection('outwards');
+    },
+    [onSelectSection],
+  );
+
+  const handleOpenOutwardIssue = useCallback(
+    (issueNumber: string) => {
+      setTransferTabActive(false);
+      setOutwardNavTarget({ section: 'regular', query: issueNumber });
+      onSelectSection('outwards');
+    },
+    [onSelectSection],
+  );
+
+  const handleOpenReport = useCallback(
+    (reportKey: ReportKey) => {
+      setInitialReportKey(reportKey);
+      onSelectSection('reports');
+    },
+    [onSelectSection],
+  );
+
+  const operatorRole = sessionUser.role;
+
+  const notify = useCallback((type: 'success' | 'error', msg: string) => {
+    const id = Date.now() + Math.random();
+    setToast({ id, type, msg });
+    window.setTimeout(() => {
+      setToast((cur) => (cur?.id === id ? null : cur));
+    }, 9000);
+  }, []);
+
+  const [syncing, setSyncing] = useState(false);
+  const [googleAccount, setGoogleAccount] = useState<ConnectedGoogleAccount | null>(null);
+  const [needsGoogleAuthPrompt, setNeedsGoogleAuthPrompt] = useState(false);
+
+  useEffect(() => {
+    return subscribeGoogleSyncAccount(setGoogleAccount);
+  }, []);
+
+  const [recoveryUrl, setRecoveryUrl] = useState(() => getGasConfig().url);
+  const [recoveringGas, setRecoveringGas] = useState(false);
+
+  const loadBootstrap = useCallback(async () => {
+    setLoading(true);
+    setLoadError(null);
+    try {
+      if (typeof window !== 'undefined' && localStorage.getItem('mb_stock_use_gas_backend') === null && localStorage.getItem('mb_use_gas_backend') === null) {
+        try {
+          const conn = await apiRequest<{
+            appsScriptWebAppUrl?: string;
+            useAppsScriptBackend?: boolean;
+          }>('/api/stock-gas-connection');
+          hydrateGasConfigFromServer(conn);
+        } catch (err) {
+          if (err instanceof ApiError && err.status === 401) {
+            throw err;
+          }
+          // Host connection metadata optional if unavailable
+        }
+      }
+
+      const activeGas = getGasConfig();
+      if (activeGas.url) {
+        setRecoveryUrl(activeGas.url);
+      }
+
+      const data = await apiRequest<StockDatabase>('/api/bootstrap');
+      setDb(data);
+      setStorageMode(getStockStorageMode());
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 401) {
+        setDb(null);
+        return;
+      }
+      if (getGasConfig().enabled) {
+        setDb(null);
+      }
+      setLoadError((err as Error).message || 'Failed to load Stock Register data.');
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    loadBootstrap();
+  }, [loadBootstrap, sessionUser.userId]);
+
+  const handleLogoutClick = async () => {
+    setSigningOut(true);
+    setDb(null);
+    try {
+      await onLogout();
+    } finally {
+      setSigningOut(false);
+    }
+  };
+
+  const handleRecoveryTestAndConnect = async () => {
+    const check = validateGasWebAppUrl(recoveryUrl);
+    if (!check.valid) {
+      setLoadError(check.error || 'Enter a valid Google Apps Script Web App URL.');
+      return;
+    }
+    setRecoveringGas(true);
+    try {
+      const health = await testGasWebAppHealth(check.cleanUrl, getGasSessionToken());
+      if (!health.ok) {
+        setLoadError(health.error || 'Google Apps Script health check failed.');
+        return;
+      }
+      if (!health.spreadsheetId || !health.databaseFolderId) {
+        setLoadError(
+          'This Apps Script deployment does not serve the standalone Stock_Code.gs backend yet. Deploy apps_script/Stock_Code.gs and publish a New Version.',
+        );
+        return;
+      }
+      setGasConfig(check.cleanUrl, true);
+      await apiRequest('/api/stock-gas-connection', {
+        method: 'PUT',
+        body: JSON.stringify({
+          appsScriptWebAppUrl: check.cleanUrl,
+          useAppsScriptBackend: true,
+        }),
+      }).catch(() => {});
+      await loadBootstrap();
+    } catch (err) {
+      setLoadError((err as Error).message);
+    } finally {
+      setRecoveringGas(false);
+    }
+  };
+
+  const handleDisableLiveGasMode = async () => {
+    setGasConfig(recoveryUrl.trim(), false);
+    await apiRequest('/api/stock-gas-connection', {
+      method: 'PUT',
+      body: JSON.stringify({
+        appsScriptWebAppUrl: recoveryUrl.trim(),
+        useAppsScriptBackend: false,
+      }),
+    }).catch(() => {});
+    await loadBootstrap();
+  };
+
+  const executeStockSyncPull = useCallback(
+    async (explicitGoogleToken?: string) => {
+      const res = await apiRequest<{
+        ok?: boolean;
+        sheetName?: string;
+        db?: StockDatabase;
+      }>('/api/stock-sync/pull', {
+        method: 'POST',
+        headers: explicitGoogleToken
+          ? { 'X-Google-Access-Token': explicitGoogleToken }
+          : undefined,
+        body: JSON.stringify({
+          databaseFolderId: db?.settings.databaseFolderId,
+          spreadsheetId: db?.settings.spreadsheetId,
+          appsScriptWebAppUrl: db?.settings.appsScriptWebAppUrl,
+        }),
+      });
+      setNeedsGoogleAuthPrompt(false);
+      if (res && 'db' in res && res.db) {
+        setDb(res.db);
+        notify(
+          'success',
+          `Synced "${res.sheetName || 'Stock Register'}" (${res.db.items.length} items, ${res.db.projects.length} projects, ${res.db.openingStock.length} opening, ${res.db.inwardsStock.length} GRNs, ${res.db.outwardsStock.length} issues).`,
+        );
+      } else {
+        await loadBootstrap();
+        notify('success', 'Stock Management System synced with Google Apps Script.');
+      }
+    },
+    [db?.settings.appsScriptWebAppUrl, db?.settings.databaseFolderId, db?.settings.spreadsheetId, loadBootstrap, notify],
+  );
+
+  const handleSyncStockData = async () => {
+    setSyncing(true);
+    try {
+      await executeStockSyncPull();
+    } catch (err) {
+      if (
+        err instanceof ApiError &&
+        (err.code === 'GOOGLE_AUTH_REQUIRED' || err.code === 'GOOGLE_AUTH_EXPIRED')
+      ) {
+        setNeedsGoogleAuthPrompt(true);
+        setToast(null);
+      } else {
+        notify('error', (err as Error).message);
+      }
+    } finally {
+      setSyncing(false);
+    }
+  };
+
+  const handleAuthorizeAndSyncGoogle = async () => {
+    setSyncing(true);
+    try {
+      const { accessToken } = await connectGoogleWorkspaceForSync();
+      await executeStockSyncPull(accessToken);
+    } catch (err) {
+      notify('error', (err as Error).message);
+    } finally {
+      setSyncing(false);
+    }
+  };
+
+  const navigateFromChild = (target: string) => {
+    if (target === 'masters') {
+      onSelectSection('item-master');
+      return;
+    }
+    onSelectSection(target as StockNavKey);
+  };
+
+  if (!db) {
+    const gasCfg = getGasConfig();
+    return (
+      <div className="flex min-h-screen flex-col items-center justify-center bg-[#F4F7F9] px-4 py-12 text-center">
+        <div className="w-full max-w-lg rounded-xl border border-[#DFE6EF] bg-white p-8 shadow-sm text-left">
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2.5">
+              <div className="flex h-10 w-10 items-center justify-center overflow-hidden rounded-lg bg-[#F5B800] p-0.5">
+                <img
+                  src="./assets/aistudio/MBIF_LOGO_2cd8502c.jpg"
+                  alt="Magic Bus Logo"
+                  className="h-full w-full rounded-md object-cover"
+                />
+              </div>
+              <p className="text-xs font-bold tracking-wide text-[#0B2E59]">
+                MAGIC BUS INDIA FOUNDATION
+              </p>
+            </div>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={onNavigateHome}
+                className="inline-flex h-8 items-center gap-1 rounded-lg border border-[#D8E2EE] px-2.5 text-xs font-medium text-[#0F2942] hover:bg-[#F4F7FB]"
+              >
+                <Home className="h-3.5 w-3.5" />
+                <span>Home</span>
+              </button>
+              <button
+                type="button"
+                disabled={signingOut}
+                onClick={handleLogoutClick}
+                className="inline-flex h-8 items-center gap-1 rounded-lg border border-[#D8E2EE] px-2.5 text-xs font-medium text-[#DC2626] hover:bg-[#FDECEC]"
+              >
+                <LogOut className="h-3.5 w-3.5" />
+                <span>Sign Out</span>
+              </button>
+            </div>
+          </div>
+          <h1 className="mt-4 text-lg font-bold text-[#0B2E59]">
+            Magic Bus Stock Management System
+          </h1>
+          {loading ? (
+            <p className="mt-3 text-sm text-[#5A6F87]">
+              {gasCfg.enabled
+                ? 'Connecting to live Google Apps Script Stock Register...'
+                : 'Loading Stock Register...'}
+            </p>
+          ) : (
+            <div className="mt-4 space-y-4">
+              <div
+                role="alert"
+                className="rounded-lg border border-[#DC2626]/35 bg-[#FDECEC] px-3.5 py-3 text-xs text-[#991B1B] space-y-1"
+              >
+                <p className="font-semibold">
+                  {gasCfg.enabled
+                    ? 'Live Google Apps Script Connection Failed'
+                    : 'Stock Register Connection Error'}
+                </p>
+                <p>{loadError || 'Unable to connect to Stock Register.'}</p>
+                {gasCfg.enabled && (
+                  <p className="text-[11px] text-[#991B1B]/85">
+                    Local/demo data is hidden while Live Google Apps Script Backend is enabled.
+                  </p>
+                )}
+              </div>
+
+              {gasCfg.enabled && (
+                <div className="space-y-2 rounded-lg border border-[#D8E2EE] bg-[#F4F7FB] p-3">
+                  <label
+                    htmlFor="gas-recovery-url"
+                    className="block text-[11px] font-semibold text-[#0F2942]"
+                  >
+                    Stock Google Apps Script Web App URL
+                  </label>
+                  <input
+                    id="gas-recovery-url"
+                    value={recoveryUrl}
+                    onChange={(e) => setRecoveryUrl(e.target.value)}
+                    placeholder="https://script.google.com/macros/s/.../exec"
+                    className="h-9 w-full rounded-lg border border-[#D8E2EE] bg-white px-3 font-mono text-xs"
+                  />
+                  <div className="flex flex-wrap items-center gap-2 pt-1">
+                    <button
+                      type="button"
+                      disabled={recoveringGas}
+                      onClick={handleRecoveryTestAndConnect}
+                      className="h-8 rounded-lg bg-[#0B2E59] px-3 text-xs font-semibold text-white hover:bg-[#12417A] disabled:opacity-50"
+                    >
+                      {recoveringGas ? 'Verifying...' : 'Test & Reconnect'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleDisableLiveGasMode}
+                      className="h-8 rounded-lg border border-[#D8E2EE] bg-white px-3 text-xs font-medium text-[#0F2942] hover:bg-slate-100"
+                    >
+                      Disable Live GAS Mode
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              <button
+                type="button"
+                onClick={loadBootstrap}
+                className="h-9 rounded-lg bg-[#0B2E59] px-4 text-xs font-semibold text-white hover:bg-[#12417A]"
+              >
+                Retry Connection
+              </button>
+            </div>
+          )}
+        </div>
+      </div>
+    );
+  }
+
+  const primaryNavItems: Array<{
+    id: string;
+    label: string;
+    icon: typeof LayoutDashboard;
+    isActive: boolean;
+    onClick: () => void;
+  }> = [
+    {
+      id: 'dashboard',
+      label: 'Dashboard',
+      icon: LayoutDashboard,
+      isActive: activeSection === 'dashboard',
+      onClick: () => {
+        setTransferTabActive(false);
+        setDashboardSubTab('overview');
+        onSelectSection('dashboard');
+      },
+    },
+    {
+      id: 'stock-register',
+      label: 'Stock Register',
+      icon: BookOpenCheck,
+      isActive: activeSection === 'stock-register',
+      onClick: () => {
+        setTransferTabActive(false);
+        onSelectSection('stock-register');
+      },
+    },
+    {
+      id: 'inwards',
+      label: 'Add Stock',
+      icon: PackagePlus,
+      isActive: activeSection === 'inwards',
+      onClick: () => {
+        setTransferTabActive(false);
+        onSelectSection('inwards');
+      },
+    },
+    {
+      id: 'outwards',
+      label: 'Issue Material',
+      icon: ArrowUpRight,
+      isActive: activeSection === 'outwards' && !transferTabActive,
+      onClick: () => handleOpenOutwardIssue(''),
+    },
+    {
+      id: 'stock-transfer',
+      label: 'Stock Transfer',
+      icon: ArrowLeftRight,
+      isActive: activeSection === 'outwards' && transferTabActive,
+      onClick: () => handleOpenTransferTab(''),
+    },
+    {
+      id: 'reports',
+      label: 'Reports',
+      icon: BarChart3,
+      isActive: activeSection === 'reports',
+      onClick: () => {
+        setTransferTabActive(false);
+        onSelectSection('reports');
+      },
+    },
+    {
+      id: 'settings',
+      label: 'Settings',
+      icon: Settings,
+      isActive: activeSection === 'settings',
+      onClick: () => {
+        setTransferTabActive(false);
+        onSelectSection('settings');
+      },
+    },
+  ];
+
+  const secondaryNavItems: Array<{
+    key: StockNavKey;
+    label: string;
+    icon: typeof LayoutDashboard;
+  }> = [
+    { key: 'opening-stock', label: 'Opening Stock', icon: ArrowDownLeft },
+    { key: 'location-stock', label: 'Location Stock', icon: MapPin },
+    { key: 'item-master', label: 'Item Master', icon: Package },
+    { key: 'variant-master', label: 'Variant Master', icon: Layers },
+    { key: 'project-master', label: 'Project Master', icon: Briefcase },
+    { key: 'category-master', label: 'Category Master', icon: Tags },
+    { key: 'location-master', label: 'Location Master', icon: MapPin },
+    { key: 'employee-master', label: 'Employee Master', icon: FolderKanban },
+    { key: 'documents', label: 'Documents', icon: FileArchive },
+    { key: 'users', label: 'User Access', icon: Users },
+  ];
+
+  const isSecondaryActive = secondaryNavItems.some(
+    (item) =>
+      activeSection === item.key ||
+      (activeSection === 'units-master' && item.key === 'item-master'),
+  );
+  const showSecondaryItems = moreModulesOpen || isSecondaryActive;
+
+  const masterControlledTab = MASTER_TAB_MAP[activeSection];
+  const displayFirstName =
+    String(sessionUser.userName || sessionUser.role || 'Staff')
+      .trim()
+      .split(/\s+/)[0] || 'Staff';
+
+  return (
+    <div className="mb-stock-canvas flex min-h-screen flex-col text-[#0F2942]">
+      {/* Magic Bus Deep Navy Top Header Bar with Gold Bottom Rule */}
+      <header className="no-print mb-gold-rule-b sticky top-0 z-40 flex h-16 w-full items-center justify-between gap-3 bg-[#0B2E59] px-3 text-white shadow-sm lg:px-5">
+        {/* Left: Mobile Drawer Trigger + Official Yellow Magic Bus Logo + Foundation Name */}
+        <div className="flex min-w-0 items-center gap-3 shrink-0">
+          <button
+            type="button"
+            onClick={() => setMobileMenuOpen(true)}
+            aria-label="Open stock modules menu"
+            className="inline-flex h-9 w-9 items-center justify-center rounded-lg border border-white/20 bg-white/10 text-white hover:bg-white/20 lg:hidden"
+          >
+            <Menu className="h-4 w-4" />
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              setTransferTabActive(false);
+              onSelectSection('dashboard');
+              setDashboardSubTab('overview');
+            }}
+            className="flex items-center gap-3 text-left"
+          >
+            <span className="flex h-10 w-10 shrink-0 items-center justify-center overflow-hidden rounded-lg bg-[#F5B800] p-0.5 shadow-sm ring-1 ring-white/25">
+              <img
+                src="./assets/aistudio/MBIF_LOGO_2cd8502c.jpg"
+                alt="Magic Bus Logo"
+                className="h-full w-full rounded-md object-cover"
+              />
+            </span>
+            <span className="hidden h-8 w-px bg-white/25 sm:block" aria-hidden="true" />
+            <span className="min-w-0 leading-tight">
+              <span className="block truncate text-sm font-extrabold tracking-tight text-white sm:text-base">
+                Magic Bus India Foundation
+              </span>
+              <span className="hidden truncate text-[11px] font-medium text-[#FEF6E0]/90 sm:block">
+                Childhood to Livelihood
+              </span>
+            </span>
+          </button>
+        </div>
+
+        {/* Right: Home Pill, Sync Data, Welcome User */}
+        <div className="flex items-center gap-2 shrink-0 sm:gap-2.5">
+          {googleAccount?.connected && (
+            <span
+              title={`Google Workspace connected: ${googleAccount.email}`}
+              className="hidden rounded-md border border-[#F5B800]/40 bg-[#12417A] px-2.5 py-1 text-[11px] font-medium text-[#FEF6E0] whitespace-nowrap xl:inline"
+            >
+              {googleAccount.email}
+            </span>
+          )}
+          <button
+            type="button"
+            onClick={onNavigateHome}
+            aria-label="Home"
+            title="Return to Magic Bus Digital Workspace"
+            className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-white/40 bg-transparent px-3 text-xs font-semibold text-white transition-colors hover:border-[#F5B800] hover:bg-white/10 whitespace-nowrap"
+          >
+            <Home className="h-3.5 w-3.5" />
+            <span className="hidden sm:inline">Home</span>
+          </button>
+          <button
+            type="button"
+            onClick={handleSyncStockData}
+            disabled={syncing}
+            title="Sync data from linked Stock Register Google Sheet / Apps Script"
+            className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-white/25 bg-[#12417A] px-2.5 text-xs font-semibold text-white transition-colors hover:border-[#F5B800] hover:bg-[#195092] disabled:opacity-50 whitespace-nowrap"
+          >
+            <RefreshCw className={`h-3.5 w-3.5 text-[#F5B800] ${syncing ? 'animate-spin' : ''}`} />
+            <span className="hidden md:inline">{syncing ? 'Syncing...' : 'Sync Data'}</span>
+          </button>
+          <span className="hidden h-6 w-px bg-white/25 sm:block" aria-hidden="true" />
+          <div
+            title={`${sessionUser.userName} (${sessionUser.role})`}
+            className="hidden items-center gap-2 text-xs font-medium text-white md:flex whitespace-nowrap"
+          >
+            <span className="flex h-7 w-7 items-center justify-center rounded-full bg-white text-[#0B2E59]">
+              <User className="h-3.5 w-3.5" />
+            </span>
+            <span>Welcome, {displayFirstName}</span>
+          </div>
+          <button
+            type="button"
+            disabled={signingOut}
+            onClick={handleLogoutClick}
+            title="Sign out of Stock Management System"
+            aria-label="Sign Out"
+            className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-white/25 bg-white/10 px-2.5 text-xs font-semibold text-white transition-colors hover:border-[#F87171]/60 hover:bg-[#DC2626]/30 disabled:opacity-50 whitespace-nowrap sm:hidden"
+          >
+            <LogOut className="h-3.5 w-3.5" />
+          </button>
+        </div>
+      </header>
+
+      {/* Body Split: Deep Navy Left Sidebar + Main Workspace Column */}
+      <div className="flex flex-1 min-w-0">
+        {/* Deep Navy Left Sidebar (Desktop lg+) */}
+        <aside
+          aria-label="Stock Management Modules"
+          className={`no-print hidden shrink-0 flex-col justify-between bg-[#0B2E59] text-white transition-all duration-150 lg:sticky lg:top-16 lg:flex lg:h-[calc(100vh-4rem)] ${
+            sidebarCollapsed ? 'w-[70px]' : 'w-[228px]'
+          }`}
+        >
+          <div className="flex flex-1 flex-col overflow-y-auto px-2.5 py-3">
+            {/* Compact Collapse Header */}
+            <div
+              className={`mb-2 flex items-center gap-2 border-b border-white/15 pb-2.5 ${
+                sidebarCollapsed ? 'justify-center' : 'justify-between px-1.5'
+              }`}
+            >
+              {!sidebarCollapsed && (
+                <div className="min-w-0">
+                  <p className="truncate text-xs font-bold text-[#F5B800]">Stock Management</p>
+                  <p className="truncate text-[11px] text-white/70">{sessionUser.role}</p>
+                </div>
+              )}
+              <button
+                type="button"
+                onClick={() => setSidebarCollapsed((v) => !v)}
+                aria-label={sidebarCollapsed ? 'Expand sidebar' : 'Collapse sidebar'}
+                title={sidebarCollapsed ? 'Expand sidebar' : 'Collapse sidebar'}
+                className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md border border-white/20 bg-white/10 text-white hover:bg-white/20"
+              >
+                {sidebarCollapsed ? (
+                  <ChevronRight className="h-3.5 w-3.5" />
+                ) : (
+                  <ChevronLeft className="h-3.5 w-3.5" />
+                )}
+              </button>
+            </div>
+
+            {/* Primary Mockup Navigation Items */}
+            <nav aria-label="Stock Workspace Navigation" className="space-y-1">
+              {primaryNavItems.map((item) => {
+                const Icon = item.icon;
+                return (
+                  <button
+                    key={item.id}
+                    type="button"
+                    onClick={item.onClick}
+                    aria-label={item.label}
+                    title={item.label}
+                    aria-current={item.isActive ? 'page' : undefined}
+                    className={`flex w-full items-center gap-2.5 rounded-lg px-3 py-2.5 text-left text-xs transition-colors ${
+                      sidebarCollapsed ? 'justify-center px-1.5' : ''
+                    } ${
+                      item.isActive
+                        ? 'bg-[#F5B800] font-bold text-[#082B50] shadow-xs'
+                        : 'font-medium text-white/90 hover:bg-[#12417A] hover:text-white'
+                    }`}
+                  >
+                    <Icon
+                      className={`h-4 w-4 shrink-0 ${
+                        item.isActive ? 'text-[#082B50]' : 'text-[#FEF6E0]/85'
+                      }`}
+                    />
+                    {!sidebarCollapsed && <span className="truncate">{item.label}</span>}
+                  </button>
+                );
+              })}
+
+              {/* Secondary Modules (Masters, Opening, Location Stock, Documents, Users) */}
+              <div className="pt-3 mt-3 border-t border-white/15">
+                {!sidebarCollapsed ? (
+                  <button
+                    type="button"
+                    onClick={() => setMoreModulesOpen((v) => !v)}
+                    aria-expanded={showSecondaryItems}
+                    className="flex w-full items-center justify-between px-3 py-1.5 text-[11px] font-semibold tracking-wide text-[#F5B800]/90 hover:text-[#F5B800]"
+                  >
+                    <span>Masters &amp; Modules</span>
+                    <ChevronRight
+                      className={`h-3.5 w-3.5 transition-transform ${
+                        showSecondaryItems ? 'rotate-90' : ''
+                      }`}
+                    />
+                  </button>
+                ) : null}
+
+                {(showSecondaryItems || sidebarCollapsed) && (
+                  <div className="mt-1 space-y-0.5">
+                    {secondaryNavItems.map((item) => {
+                      const Icon = item.icon;
+                      const isActive =
+                        activeSection === item.key ||
+                        (activeSection === 'units-master' && item.key === 'item-master');
+                      return (
+                        <button
+                          key={item.key}
+                          type="button"
+                          onClick={() => {
+                            setTransferTabActive(false);
+                            onSelectSection(item.key);
+                          }}
+                          aria-label={item.label}
+                          title={item.label}
+                          aria-current={isActive ? 'page' : undefined}
+                          className={`flex w-full items-center gap-2.5 rounded-lg px-3 py-2 text-left text-xs transition-colors ${
+                            sidebarCollapsed ? 'justify-center px-1.5' : ''
+                          } ${
+                            isActive
+                              ? 'bg-[#F5B800] font-bold text-[#082B50]'
+                              : 'font-medium text-white/80 hover:bg-[#12417A] hover:text-white'
+                          }`}
+                        >
+                          <Icon
+                            className={`h-3.5 w-3.5 shrink-0 ${
+                              isActive ? 'text-[#082B50]' : 'text-white/70'
+                            }`}
+                          />
+                          {!sidebarCollapsed && <span className="truncate">{item.label}</span>}
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            </nav>
+          </div>
+
+          {/* Bottom Logout Button */}
+          <div className="border-t border-white/15 p-2.5">
+            <button
+              type="button"
+              disabled={signingOut}
+              onClick={handleLogoutClick}
+              title="Logout"
+              className={`flex w-full items-center gap-2.5 rounded-lg px-3 py-2 text-left text-xs font-semibold text-white/90 transition-colors hover:bg-[#DC2626]/25 hover:text-white disabled:opacity-50 ${
+                sidebarCollapsed ? 'justify-center px-1.5' : ''
+              }`}
+            >
+              <LogOut className="h-4 w-4 shrink-0 text-[#F5B800]" />
+              {!sidebarCollapsed && <span>{signingOut ? 'Logging Out...' : 'Logout'}</span>}
+            </button>
+          </div>
+        </aside>
+
+        {/* Tablet & Mobile Stock Drawer (< lg) */}
+        {mobileMenuOpen && (
+          <div className="no-print fixed inset-0 z-[1150] flex lg:hidden">
+            <div
+              className="fixed inset-0 bg-[#082B50]/70"
+              onClick={() => setMobileMenuOpen(false)}
+            />
+            <aside className="relative z-10 flex w-72 flex-col justify-between bg-[#0B2E59] text-white shadow-2xl">
+              <div className="flex-1 overflow-y-auto px-3 py-4">
+                <div className="mb-3 flex items-center justify-between border-b border-white/15 pb-3">
+                  <div className="flex items-center gap-2.5">
+                    <span className="flex h-9 w-9 shrink-0 items-center justify-center overflow-hidden rounded-lg bg-[#F5B800] p-0.5">
+                      <img
+                        src="./assets/aistudio/MBIF_LOGO_2cd8502c.jpg"
+                        alt="Magic Bus Logo"
+                        className="h-full w-full rounded-md object-cover"
+                      />
+                    </span>
+                    <div>
+                      <p className="text-xs font-bold text-white">{sessionUser.userName}</p>
+                      <p className="text-[11px] text-[#FEF6E0]/80">{sessionUser.role}</p>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setMobileMenuOpen(false)}
+                    aria-label="Close stock modules menu"
+                    className="rounded-lg p-1.5 text-white/80 hover:bg-white/10 hover:text-white"
+                  >
+                    <X className="h-4 w-4" />
+                  </button>
+                </div>
+
+                <nav aria-label="Stock Mobile Navigation" className="space-y-1">
+                  {primaryNavItems.map((item) => {
+                    const Icon = item.icon;
+                    return (
+                      <button
+                        key={item.id}
+                        type="button"
+                        onClick={() => {
+                          item.onClick();
+                          setMobileMenuOpen(false);
+                        }}
+                        className={`flex w-full items-center gap-2.5 rounded-lg px-3 py-2.5 text-left text-xs ${
+                          item.isActive
+                            ? 'bg-[#F5B800] font-bold text-[#082B50]'
+                            : 'font-medium text-white/90 hover:bg-[#12417A]'
+                        }`}
+                      >
+                        <Icon
+                          className={`h-4 w-4 shrink-0 ${
+                            item.isActive ? 'text-[#082B50]' : 'text-[#FEF6E0]/85'
+                          }`}
+                        />
+                        <span>{item.label}</span>
+                      </button>
+                    );
+                  })}
+
+                  <div className="pt-3 mt-3 border-t border-white/15 space-y-0.5">
+                    <p className="px-3 pb-1 text-[11px] font-semibold text-[#F5B800]">
+                      Masters &amp; Modules
+                    </p>
+                    {secondaryNavItems.map((item) => {
+                      const Icon = item.icon;
+                      const isActive = activeSection === item.key;
+                      return (
+                        <button
+                          key={item.key}
+                          type="button"
+                          onClick={() => {
+                            setTransferTabActive(false);
+                            onSelectSection(item.key);
+                            setMobileMenuOpen(false);
+                          }}
+                          className={`flex w-full items-center gap-2.5 rounded-lg px-3 py-2 text-left text-xs ${
+                            isActive
+                              ? 'bg-[#F5B800] font-bold text-[#082B50]'
+                              : 'font-medium text-white/80 hover:bg-[#12417A]'
+                          }`}
+                        >
+                          <Icon
+                            className={`h-3.5 w-3.5 shrink-0 ${
+                              isActive ? 'text-[#082B50]' : 'text-white/70'
+                            }`}
+                          />
+                          <span>{item.label}</span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </nav>
+              </div>
+              <div className="border-t border-white/15 bg-[#082B50] p-3 text-xs space-y-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setMobileMenuOpen(false);
+                    onNavigateHome();
+                  }}
+                  className="flex h-9 w-full items-center justify-center gap-1.5 rounded-lg border border-white/25 bg-white/10 font-medium text-white"
+                >
+                  <Home className="h-3.5 w-3.5" />
+                  <span>Home</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={signingOut}
+                  onClick={handleLogoutClick}
+                  className="flex h-9 w-full items-center justify-center gap-1.5 rounded-lg bg-[#DC2626]/90 font-semibold text-white"
+                >
+                  <LogOut className="h-3.5 w-3.5" />
+                  <span>{signingOut ? 'Logging Out...' : 'Logout'}</span>
+                </button>
+              </div>
+            </aside>
+          </div>
+        )}
+
+        {/* Main Workspace Content Column */}
+        <div className="flex min-w-0 flex-1 flex-col">
+          {storageMode === 'gas' && (
+            <div className="no-print mx-4 mt-4 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[#F5B800]/55 bg-[#FEF6E0] px-4 py-2 text-xs font-medium text-[#0B2E59] lg:mx-6">
+              <span>
+                Live Google Apps Script Backend connected via authenticated server proxy.
+              </span>
+            </div>
+          )}
+
+          {needsGoogleAuthPrompt && (
+            <div className="no-print mx-4 mt-4 lg:mx-6">
+              <div
+                role="region"
+                aria-label="Google Sheet Sync Authorization"
+                className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[#0B2E59]/20 bg-white px-4 py-3 text-xs text-[#0F2942] shadow-2xs"
+              >
+                <div className="min-w-0 flex-1">
+                  <p className="font-semibold text-[#0B2E59]">
+                    Google Sheet permission needed to pull live Stock Register rows
+                  </p>
+                  <p className="mt-0.5 text-[#5A6F87]">
+                    Connect your Google account once to read Sheet{' '}
+                    <span className="font-mono">{db.settings.spreadsheetId}</span>, or import an{' '}
+                    <span className="font-mono">.xlsx</span> export in Settings.
+                  </p>
+                </div>
+                <div className="flex flex-wrap items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    onClick={handleAuthorizeAndSyncGoogle}
+                    disabled={syncing}
+                    className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-[#0B2E59] px-3 text-xs font-semibold text-white hover:bg-[#12417A] disabled:opacity-50 whitespace-nowrap"
+                  >
+                    <RefreshCw className={`h-3.5 w-3.5 ${syncing ? 'animate-spin' : ''}`} />
+                    <span>{syncing ? 'Connecting...' : 'Connect Google & Sync Now'}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setNeedsGoogleAuthPrompt(false);
+                      onSelectSection('settings');
+                    }}
+                    className="inline-flex h-8 items-center rounded-lg border border-[#D8E2EE] bg-white px-3 text-xs font-semibold text-[#0B2E59] hover:bg-[#F4F7FB] whitespace-nowrap"
+                  >
+                    Open Settings
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setNeedsGoogleAuthPrompt(false)}
+                    aria-label="Dismiss Google sync prompt"
+                    className="p-1 text-[#5A6F87] hover:text-[#0B2E59]"
+                  >
+                    <X className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {toast && (
+            <div
+              data-testid="flash-toast"
+              className="no-print fixed top-20 right-4 left-4 z-[1200] sm:left-auto sm:w-full sm:max-w-md"
+            >
+              <div
+                role={toast.type === 'error' ? 'alert' : 'status'}
+                aria-live={toast.type === 'error' ? 'assertive' : 'polite'}
+                className={`flex items-start gap-3 rounded-xl border px-4 py-3.5 shadow-xl ring-1 ring-[#0B2E59]/10 transition-all duration-200 ${
+                  toast.type === 'success'
+                    ? 'border-[#15803D]/40 bg-[#E7F5EC] text-[#0B2E59]'
+                    : 'border-[#DC2626]/40 bg-[#FDECEC] text-[#7F1D1D]'
+                }`}
+              >
+                <div
+                  className={`mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-lg ${
+                    toast.type === 'success'
+                      ? 'bg-[#15803D] text-white'
+                      : 'bg-[#DC2626] text-white'
+                  }`}
+                >
+                  {toast.type === 'success' ? (
+                    <CheckCircle2 className="h-4 w-4" />
+                  ) : (
+                    <AlertCircle className="h-4 w-4" />
+                  )}
+                </div>
+                <div className="min-w-0 flex-1">
+                  <p
+                    className={`text-xs font-bold tracking-wide uppercase ${
+                      toast.type === 'success' ? 'text-[#15803D]' : 'text-[#991B1B]'
+                    }`}
+                  >
+                    {toast.type === 'success' ? 'Confirmation' : 'Action Required'}
+                  </p>
+                  <p className="mt-0.5 text-xs leading-relaxed font-medium text-[#0F2942]">
+                    {toast.msg}
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setToast(null)}
+                  aria-label="Dismiss notification"
+                  className="shrink-0 rounded-md p-1 text-[#5A6F87] hover:bg-white/60 hover:text-[#0B2E59]"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              </div>
+            </div>
+          )}
+
+          <main className="mx-auto w-full max-w-[1440px] flex-1 p-4 lg:p-6">
+            <Suspense
+              fallback={
+                <div className="flex min-h-[260px] flex-col items-center justify-center rounded-xl border border-[#D8E2EE] bg-white p-8 text-center shadow-xs">
+                  <div className="h-8 w-8 animate-spin rounded-full border-3 border-[#D8E2EE] border-t-[#0B2E59]" />
+                  <p className="mt-3 text-xs font-semibold text-[#0B2E59]">Loading module...</p>
+                </div>
+              }
+            >
+            {activeSection === 'dashboard' && (
+              <DashboardView
+                db={db}
+                onNavigate={navigateFromChild}
+                activeTab={dashboardSubTab}
+                onTabChange={setDashboardSubTab}
+                projectFilter={projectFilter}
+                onProjectFilterChange={setProjectFilter}
+                searchQuery={globalSearchQuery}
+                onSearchQueryChange={setGlobalSearchQuery}
+                onOpenTransferTab={handleOpenTransferTab}
+                onOpenOutwardIssue={handleOpenOutwardIssue}
+                onOpenReport={handleOpenReport}
+              />
+            )}
+            {masterControlledTab && (
+              <MastersView
+                db={db}
+                userRole={operatorRole}
+                onRefresh={loadBootstrap}
+                onNotify={notify}
+                controlledTab={masterControlledTab}
+                onTabChange={(tab) => onSelectSection(REVERSE_MASTER_MAP[tab])}
+                initialVariantItemId={variantItemFilter}
+                onVariantItemFilterChange={setVariantItemFilter}
+              />
+            )}
+            {activeSection === 'opening-stock' && (
+              <OpeningStockView
+                db={db}
+                userRole={operatorRole}
+                onRefresh={loadBootstrap}
+                onNotify={notify}
+              />
+            )}
+            {activeSection === 'inwards' && (
+              <InwardStockView
+                db={db}
+                userRole={operatorRole}
+                onRefresh={loadBootstrap}
+                onNotify={notify}
+              />
+            )}
+            {activeSection === 'outwards' && (
+              <OutwardStockView
+                db={db}
+                userRole={operatorRole}
+                onRefresh={loadBootstrap}
+                onNotify={notify}
+                initialSection={outwardNavTarget?.section}
+                initialFocusQuery={outwardNavTarget?.query}
+                onClearInitialFocus={() => setOutwardNavTarget(null)}
+              />
+            )}
+            {activeSection === 'location-stock' && <LocationStockView db={db} />}
+            {activeSection === 'stock-register' && (
+              <ReportsView
+                key="stock-register-summary"
+                db={db}
+                fixedReportKey="stock-summary"
+                onOpenTransferTab={handleOpenTransferTab}
+                onOpenOutwardIssue={handleOpenOutwardIssue}
+              />
+            )}
+            {activeSection === 'reports' && (
+              <ReportsView
+                key="reports-all"
+                db={db}
+                initialReportKey={initialReportKey}
+                onClearInitialReportKey={() => setInitialReportKey(undefined)}
+                onOpenTransferTab={handleOpenTransferTab}
+                onOpenOutwardIssue={handleOpenOutwardIssue}
+              />
+            )}
+            {activeSection === 'documents' && <DocumentRegisterView db={db} />}
+            {activeSection === 'users' && (
+              <UsersManagementView
+                db={db}
+                userRole={operatorRole}
+                currentUserId={sessionUser.userId}
+                onRefresh={loadBootstrap}
+                onNotify={notify}
+              />
+            )}
+            {activeSection === 'settings' && (
+              <SettingsView
+                db={db}
+                userRole={operatorRole}
+                onRefresh={loadBootstrap}
+                onNotify={notify}
+              />
+            )}
+            </Suspense>
+          </main>
+
+          {/* Deep Navy Footer Bar with Gold Top Rule */}
+          <footer className="no-print mb-gold-rule-t mt-auto flex flex-wrap items-center justify-between gap-2 bg-[#0B2E59] px-5 py-3 text-xs text-white">
+            <p className="italic font-medium text-[#FEF6E0]">Together for a brighter future</p>
+            <p className="font-medium text-white/90">
+              Magic Bus India Foundation <span className="mx-1.5 text-[#F5B800]">|</span> Stock Management System
+            </p>
+          </footer>
+        </div>
+      </div>
+    </div>
+  );
+}

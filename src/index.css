@@ -1,0 +1,275 @@
+@import "tailwindcss";
+
+@layer base {
+  :root {
+    --font-sans: 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+    --font-mono: 'IBM Plex Mono', ui-monospace, SFMono-Regular, monospace;
+    --mb-navy: #0B2E59;
+    --mb-navy-secondary: #12417A;
+    --mb-navy-deep: #082B50;
+    --mb-nav-bg: #0B2E59;
+    --mb-nav-deep: #082B50;
+    --mb-nav-accent: #12417A;
+    --mb-nav-active-bg: #F5B800;
+    --mb-heading: #0B2E59;
+    --mb-heading-secondary: #12417A;
+    --mb-white: #FFFFFF;
+    --mb-bg: #F4F7FB;
+    --mb-gold: #F5B800;
+    --mb-gold-hover: #E0A800;
+    --mb-gold-light: #FEF6E0;
+    --mb-text: #0F2942;
+    --mb-text-muted: #5A6F87;
+    --mb-border: #D8E2EE;
+    --mb-success: #15803D;
+    --mb-warning: #D97706;
+    --mb-danger: #DC2626;
+
+    --stock-canvas: #F4F7FB;
+    --stock-surface: #FFFFFF;
+    --stock-border: #D8E2EE;
+    --stock-primary: #0B2E59;
+    --stock-primary-hover: #12417A;
+    --stock-accent-ring: #F5B800;
+  }
+
+  body {
+    font-family: var(--font-sans);
+    background-color: #F4F7FB;
+    color: #0F2942;
+  }
+
+  .font-mono,
+  .tabular-nums {
+    font-variant-numeric: tabular-nums;
+  }
+}
+
+/* Clean ice-tinted corporate canvas for the Stock Management Workspace */
+.mb-stock-canvas {
+  background-color: #F4F7FB;
+}
+
+/* Dedicated Platform & Stock Navy Sidebar / Mobile Bar */
+.mb-plat-sidebar,
+.mb-plat-mobilebar {
+  background-color: #0B2E59;
+  color: #FFFFFF;
+}
+
+/* Gold accent rule used under header and above footer */
+.mb-gold-rule-b {
+  border-bottom: 3px solid #F5B800;
+}
+
+.mb-gold-rule-t {
+  border-top: 3px solid #F5B800;
+}
+
+@keyframes mbModalBackdropIn {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes mbModalDialogIn {
+  from {
+    opacity: 0;
+    transform: translateY(8px) scale(0.98);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.mb-modal-backdrop-in {
+  animation: mbModalBackdropIn 150ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+.mb-modal-dialog-in {
+  animation: mbModalDialogIn 180ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .mb-modal-backdrop-in,
+  .mb-modal-dialog-in {
+    animation: none !important;
+  }
+}
+
+@media print {
+  @page {
+    size: landscape;
+    margin: 10mm;
+  }
+  .mb-plat-sidebar,
+  .mb-plat-mobilebar,
+  aside.no-print,
+  header.no-print,
+  footer.no-print,
+  .no-print {
+    display: none !important;
+  }
+  .print-only-report {
+    display: block !important;
+    overflow: visible !important;
+    width: 100% !important;
+  }
+  .print-only-report table {
+    width: 100% !important;
+    border-collapse: collapse !important;
+    font-size: 7.5px !important;
+    line-height: 1.25 !important;
+    table-layout: auto !important;
+  }
+  .print-only-report th,
+  .print-only-report td {
+    border: 0.5px solid #cbd5e1 !important;
+    padding: 2px 3px !important;
+    word-break: break-word !important;
+    vertical-align: top !important;
+  }
+  .print-only-report thead {
+    display: table-header-group !important;
+  }
+  .print-only-report tr {
+    break-inside: avoid !important;
+    page-break-inside: avoid !important;
+  }
+  body.printing-item-modal .print-only-report {
+    display: none !important;
+  }
+  body.printing-item-modal .print-only-item-modal {
+    display: block !important;
+    overflow: visible !important;
+    width: 100% !important;
+  }
+  .print-only-item-modal table {
+    width: 100% !important;
+    border-collapse: collapse !important;
+    font-size: 9px !important;
+    line-height: 1.3 !important;
+  }
+  .print-only-item-modal th,
+  .print-only-item-modal td {
+    border: 0.5px solid #cbd5e1 !important;
+    padding: 4px 6px !important;
+    vertical-align: top !important;
+  }
+  .print-only-item-modal thead {
+    display: table-header-group !important;
+  }
+  .print-only-item-modal tr {
+    break-inside: avoid !important;
+    page-break-inside: avoid !important;
+  }
+  @page requisition-portrait {
+    size: A4 portrait;
+    margin: 8mm 10mm;
+  }
+  body.printing-requisition-form,
+  body.printing-requisition-form #root,
+  body.printing-requisition-form #root > div {
+    background: #ffffff !important;
+  }
+  body.printing-requisition-form .print-only-report,
+  body.printing-requisition-form .print-only-item-modal {
+    display: none !important;
+  }
+  body.printing-requisition-form main > div > :not(.print-only-requisition-form) {
+    display: none !important;
+  }
+  body.printing-requisition-form .print-only-requisition-form {
+    display: block !important;
+    page: requisition-portrait;
+    width: 100% !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    overflow: visible !important;
+    background: #ffffff !important;
+  }
+  body.printing-requisition-form .requisition-letter-sheet {
+    max-width: 100% !important;
+    width: 100% !important;
+    margin: 0 !important;
+    padding: 2mm 1mm !important;
+    box-shadow: none !important;
+    border: none !important;
+  }
+  body.printing-requisition-form .requisition-letter-sheet table {
+    width: 100% !important;
+    border-collapse: collapse !important;
+  }
+  body.printing-requisition-form .requisition-letter-sheet tr {
+    break-inside: avoid !important;
+    page-break-inside: avoid !important;
+  }
+  @page stock-summary-portrait {
+    size: A4 portrait;
+    margin: 9mm 10mm;
+  }
+  @page stock-summary-landscape {
+    size: A4 landscape;
+    margin: 9mm 10mm;
+  }
+  body.printing-stock-summary,
+  body.printing-stock-summary #root,
+  body.printing-stock-summary #root > div {
+    background: #ffffff !important;
+  }
+  body.printing-stock-summary .print-only-report,
+  body.printing-stock-summary .print-only-item-modal,
+  body.printing-stock-summary .print-only-requisition-form {
+    display: none !important;
+  }
+  body.printing-stock-summary main > div > :not(.print-only-stock-summary) {
+    display: none !important;
+  }
+  body.printing-stock-summary .print-only-stock-summary {
+    display: block !important;
+    page: stock-summary-portrait;
+    width: 100% !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    overflow: visible !important;
+    background: #ffffff !important;
+  }
+  body.printing-stock-summary.printing-stock-summary-landscape .print-only-stock-summary {
+    page: stock-summary-landscape;
+  }
+  body.printing-stock-summary .stock-summary-print-sheet {
+    max-width: 100% !important;
+    width: 100% !important;
+    margin: 0 !important;
+    padding: 1mm 1mm !important;
+    box-shadow: none !important;
+    border: none !important;
+  }
+  body.printing-stock-summary .stock-summary-print-sheet table {
+    width: 100% !important;
+    border-collapse: collapse !important;
+  }
+  body.printing-stock-summary .stock-summary-print-sheet thead {
+    display: table-header-group !important;
+  }
+  body.printing-stock-summary .stock-summary-print-sheet tr {
+    break-inside: avoid !important;
+    page-break-inside: avoid !important;
+  }
+  main {
+    padding: 0 !important;
+    margin: 0 !important;
+    width: 100% !important;
+    max-width: 100% !important;
+    overflow: visible !important;
+  }
+  body {
+    background: #ffffff !important;
+    -webkit-print-color-adjust: exact;
+    print-color-adjust: exact;
+  }
+}

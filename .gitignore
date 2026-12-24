@@ -1,0 +1,14 @@
+node_modules/
+build/
+dist/
+dist-stock/
+dist-budget/
+coverage/
+data/
+server.js
+*.zip
+.DS_Store
+*.log
+.env*
+!.env.example
+.playwright-cli/
