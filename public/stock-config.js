@@ -10,5 +10,4 @@
 window.__MB_STOCK_CONFIG__ = {
   backendMode: 'gas',
   appsScriptWebAppUrl: '',
-  googleOAuthClientId: '',
 };

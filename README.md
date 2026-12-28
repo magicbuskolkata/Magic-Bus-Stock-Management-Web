@@ -88,11 +88,9 @@ Copy `.env.example` to `.env` for local full-stack runs (never commit `.env`):
 | `VITE_BACKEND_MODE` | Build (`gas` for GitHub Pages) | No | Selects direct Apps Script transport |
 | `VITE_BASE_PATH` | Build (`/Magic-Bus-Stock-Management/`) | No | GitHub Pages repository subpath |
 | `VITE_STOCK_GAS_URL` | Build / `public/stock-config.js` | No | Deployed `Stock_Code.gs` `/exec` URL |
-| `VITE_GOOGLE_OAUTH_CLIENT_ID` | Build / `public/stock-config.js` | No | Public Google OAuth 2.0 Web Client ID for **Sign in with Google** button |
 | `GEMINI_API_KEY` | Express server / Apps Script Properties | **Yes** | Optional PDF extraction key |
 | `STOCK_GAS_SHARED_SECRET` | Express server / Apps Script Properties | **Yes** | Optional Express-only proxy secret (leave unset for direct GitHub Pages) |
-| `REQUIRE_GOOGLE_ID_TOKEN` | Apps Script Script Properties | No | Set to `true` to enforce verified Google ID tokens (recommended on GitHub Pages) |
-| `GOOGLE_OAUTH_CLIENT_ID` | Apps Script Script Properties | No | Required when `REQUIRE_GOOGLE_ID_TOKEN=true` |
+| `STOCK_OTP_WEBHOOK_URL` | Express server | **Yes** | Optional HTTPS mail webhook for Express-only OTP delivery when no Apps Script backend is connected |
 | `SPREADSHEET_ID` | Apps Script Script Properties | No | Optional override for existing `Stock Register` Sheet ID |
 | `DATABASE_FOLDER_ID` | Apps Script Script Properties | No | Optional override for existing Stock Database Folder ID |
 

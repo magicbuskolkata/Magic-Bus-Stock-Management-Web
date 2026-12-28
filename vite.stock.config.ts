@@ -48,8 +48,7 @@ export default defineConfig(() => {
 
           // Inject runtime VITE_STOCK_GAS_URL into stock-config.js if provided at build time
           const envGasUrl = (process.env.VITE_STOCK_GAS_URL || '').trim();
-          const envClientId = (process.env.VITE_GOOGLE_OAUTH_CLIENT_ID || '').trim();
-          if (envGasUrl || envClientId) {
+          if (envGasUrl) {
             const cfgPath = path.join(outDir, 'stock-config.js');
             fs.writeFileSync(
               cfgPath,
@@ -57,7 +56,6 @@ export default defineConfig(() => {
                 {
                   backendMode: 'gas',
                   appsScriptWebAppUrl: envGasUrl,
-                  googleOAuthClientId: envClientId,
                 },
                 null,
                 2,

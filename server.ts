@@ -14,11 +14,13 @@ import {
   clearFailedLoginAttempts,
   createPersistentSession,
   createRequireAuthMiddleware,
+  discardLoginOtpChallenge,
   extractSessionToken,
   formatStaffNameFromEmail,
   getEnvGasSharedSecret,
   isAllowedStockEmail,
   isRateLimitedLogin,
+  issueLoginOtpChallenge,
   loadCredentials,
   needsInitialAdminSetup,
   recordFailedLoginAttempt,
@@ -30,6 +32,7 @@ import {
   sanitizeUserForClient,
   setUserPasswordHash,
   validatePasswordStrength,
+  verifyLoginOtpChallenge,
   verifyUserCredentials,
   type AuthedRequest,
 } from './server/auth';
@@ -344,6 +347,69 @@ function isValidStockGasUrl(rawUrl?: string): boolean {
   }
 }
 
+function isSafeHttpsWebhookUrl(rawUrl?: string): boolean {
+  const clean = String(rawUrl || '').trim();
+  if (!clean) return false;
+  try {
+    const parsed = new URL(clean);
+    if (parsed.protocol !== 'https:') return false;
+    const host = parsed.hostname.toLowerCase();
+    if (
+      host === 'localhost' ||
+      host === '127.0.0.1' ||
+      host === '::1' ||
+      host === '0.0.0.0' ||
+      host.endsWith('.local') ||
+      host === '169.254.169.254' ||
+      /^10\./.test(host) ||
+      /^192\.168\./.test(host) ||
+      /^172\.(1[6-9]|2\d|3[0-1])\./.test(host) ||
+      /^169\.254\./.test(host)
+    ) {
+      return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function postGasPublicAuthAction(
+  gasUrl: string,
+  action: 'requestLoginOtp' | 'verifyLoginOtp',
+  payload: Record<string, unknown>,
+): Promise<Record<string, unknown>> {
+  const res = await fetch(gasUrl, {
+    method: 'POST',
+    headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+    // Intentionally omit sharedSecret so Stock_Code.gs always enforces Email OTP verification.
+    body: JSON.stringify({
+      app: 'stock',
+      action,
+      ...payload,
+    }),
+    redirect: 'follow',
+    signal: AbortSignal.timeout(25000),
+  });
+  const text = (await res.text()).trim();
+  if (!res.ok || !text || text.startsWith('<')) {
+    return {
+      ok: false,
+      code: 'OTP_BACKEND_ERROR',
+      error: 'Unable to reach the Stock Apps Script authentication service. Please try again.',
+    };
+  }
+  try {
+    return JSON.parse(text) as Record<string, unknown>;
+  } catch {
+    return {
+      ok: false,
+      code: 'OTP_BACKEND_ERROR',
+      error: 'Authentication service returned an invalid response. Please try again.',
+    };
+  }
+}
+
 const gasSessionTokenCache = new Map<string, { token: string; expiresAt: number }>();
 
 async function ensureStockGasSessionToken(
@@ -356,37 +422,13 @@ async function ensureStockGasSessionToken(
     return undefined;
   }
   const cacheKey = `${gasUrl}::${cleanEmail}`;
-  const cached = gasSessionTokenCache.get(cacheKey);
-  if (!forceRefresh && cached && cached.expiresAt > Date.now() + 60_000) {
-    return cached.token;
+  if (forceRefresh) {
+    gasSessionTokenCache.delete(cacheKey);
+    return undefined;
   }
-  try {
-    const loginRes = await fetch(gasUrl, {
-      method: 'POST',
-      headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-      body: JSON.stringify({
-        app: 'stock',
-        action: 'login',
-        email: cleanEmail,
-      }),
-      redirect: 'follow',
-      signal: AbortSignal.timeout(20000),
-    });
-    const loginText = (await loginRes.text()).trim();
-    if (!loginRes.ok || !loginText || loginText.startsWith('<')) {
-      return undefined;
-    }
-    const parsed = JSON.parse(loginText) as { ok?: boolean; session?: { token?: string } };
-    const token = parsed.ok ? String(parsed.session?.token || '').trim() : '';
-    if (token) {
-      gasSessionTokenCache.set(cacheKey, {
-        token,
-        expiresAt: Date.now() + 5 * 60 * 60 * 1000,
-      });
-      return token;
-    }
-  } catch {
-    // Ignore GAS login token failure; caller handles error response
+  const cached = gasSessionTokenCache.get(cacheKey);
+  if (cached && cached.expiresAt > Date.now() + 60_000) {
+    return cached.token;
   }
   return undefined;
 }
@@ -1050,24 +1092,257 @@ async function startServer() {
     });
   });
 
-  // Passwordless registered-email authentication: setup step is not needed
+  // Passwordless Email OTP authentication: password setup step is not needed
   app.post('/api/auth/setup', (_req: AuthedRequest, res) => {
     res.status(403).json({
-      error: 'Password setup is disabled. Authorised users can sign in directly with their registered email address.',
+      error:
+        'Password setup is disabled. Authorised @magicbusindia.org users sign in using a one-time email verification code.',
       code: 'SETUP_DISABLED',
     });
   });
 
-  // Passwordless Email Authentication (persistent HttpOnly session cookie)
-  app.post('/api/auth/login', async (req: AuthedRequest, res) => {
+  // Step 1: Request a single-use 6-digit Email OTP (no Google ID Token required)
+  app.post('/api/auth/request-otp', async (req: AuthedRequest, res) => {
     try {
-      const { email, rememberMe } = (req.body || {}) as {
+      const { email } = (req.body || {}) as { email?: string };
+      const cleanEmail = String(email || '').trim().toLowerCase();
+      if (!cleanEmail) {
+        res.status(400).json({
+          error: AUTH_ERROR_MESSAGES.INVALID_DOMAIN,
+          code: 'EMAIL_REQUIRED',
+        });
+        return;
+      }
+
+      const clientIp = req.ip || req.socket.remoteAddress || 'unknown';
+      const domainRateKey = `${clientIp}::domain`;
+      const rateStatus = isRateLimitedLogin(domainRateKey);
+      if (rateStatus.limited) {
+        await runWithDbLock((db) => {
+          appendAuditLog(db, {
+            userId: 'SYSTEM',
+            userName: cleanEmail,
+            action: 'OTP_RATE_LIMITED',
+            entityType: 'Security',
+            entityId: cleanEmail,
+            details: `OTP request temporarily locked (${rateStatus.retryAfterSeconds}s remaining)`,
+          });
+        }).catch(() => {});
+        res.status(429).json({
+          error: `Too many failed sign-in attempts. Please wait ${Math.ceil(rateStatus.retryAfterSeconds / 60)} minute(s) before trying again.`,
+          code: 'RATE_LIMITED',
+        });
+        return;
+      }
+
+      if (!isAllowedStockEmail(cleanEmail)) {
+        recordFailedLoginAttempt(domainRateKey);
+        await runWithDbLock((db) => {
+          appendAuditLog(db, {
+            userId: 'UNKNOWN',
+            userName: cleanEmail,
+            action: 'LOGIN_DENIED_DOMAIN',
+            entityType: 'Security',
+            entityId: cleanEmail,
+            details: 'Blocked OTP request from unauthorized email domain',
+          });
+        }).catch(() => {});
+        res.status(403).json({
+          error: AUTH_ERROR_MESSAGES.INVALID_DOMAIN,
+          code: 'DOMAIN_NOT_ALLOWED',
+        });
+        return;
+      }
+
+      clearFailedLoginAttempts(domainRateKey);
+      const dbSnapshot = loadDatabase();
+      const liveUser = (dbSnapshot.users || []).find(
+        (u) => u.email.trim().toLowerCase() === cleanEmail,
+      );
+      if (!liveUser) {
+        await runWithDbLock((db) => {
+          appendAuditLog(db, {
+            userId: 'UNKNOWN',
+            userName: cleanEmail,
+            action: 'LOGIN_DENIED_UNREGISTERED',
+            entityType: 'Security',
+            entityId: cleanEmail,
+            details: 'Blocked OTP request: email is not registered in User Permissions',
+          });
+        }).catch(() => {});
+        res.status(403).json({
+          error: AUTH_ERROR_MESSAGES.NOT_AUTHORIZED,
+          code: 'USER_NOT_REGISTERED',
+        });
+        return;
+      }
+      if (liveUser.activeStatus === 'Inactive') {
+        await runWithDbLock((db) => {
+          appendAuditLog(db, {
+            userId: liveUser.userId,
+            userName: liveUser.userName,
+            action: 'LOGIN_DENIED_INACTIVE',
+            entityType: 'UserPermissions',
+            entityId: liveUser.userId,
+            details: 'Blocked OTP request by Inactive user',
+          });
+        }).catch(() => {});
+        res.status(403).json({
+          error: AUTH_ERROR_MESSAGES.INACTIVE,
+          code: 'ACCOUNT_INACTIVE',
+        });
+        return;
+      }
+
+      const roleNorm = normalizeUserRole(liveUser.role);
+      const permNorm = normalizePermissionLevel(liveUser.permission, liveUser.role);
+      const assignedLoc = String(liveUser.location || '').trim();
+      if (!assignedLoc && !(roleNorm === 'Admin' && permNorm === 'Full Access')) {
+        res.status(403).json({
+          error: AUTH_ERROR_MESSAGES.LOCATION_REQUIRED,
+          code: 'LOCATION_REQUIRED',
+        });
+        return;
+      }
+
+      const gasUrl = String(dbSnapshot.settings?.appsScriptWebAppUrl || DEFAULT_STOCK_GAS_URL).trim();
+      if (isValidStockGasUrl(gasUrl)) {
+        const gasRes = await postGasPublicAuthAction(gasUrl, 'requestLoginOtp', {
+          email: cleanEmail,
+        });
+        if (!gasRes.ok) {
+          const code = String(gasRes.code || 'OTP_SEND_FAILED');
+          const status =
+            code === 'OTP_COOLDOWN' || code === 'RATE_LIMITED'
+              ? 429
+              : code === 'DOMAIN_NOT_ALLOWED' ||
+                  code === 'USER_NOT_REGISTERED' ||
+                  code === 'ACCOUNT_INACTIVE' ||
+                  code === 'LOCATION_REQUIRED'
+                ? 403
+                : 502;
+          res.status(status).json({
+            ok: false,
+            code,
+            retryAfterSeconds: gasRes.retryAfterSeconds,
+            error: String(
+              gasRes.error ||
+                'Unable to send verification code email right now. Please contact the Administrator.',
+            ),
+          });
+          return;
+        }
+        res.json({
+          ok: true,
+          email: cleanEmail,
+          expiresInSeconds: Number(gasRes.expiresInSeconds || 600),
+          cooldownSeconds: Number(gasRes.cooldownSeconds || 45),
+          message: String(
+            gasRes.message || `A 6-digit verification code has been sent to ${cleanEmail}.`,
+          ),
+        });
+        return;
+      }
+
+      const webhookUrl = String(process.env.STOCK_OTP_WEBHOOK_URL || '').trim();
+      if (!isSafeHttpsWebhookUrl(webhookUrl)) {
+        res.status(503).json({
+          ok: false,
+          code: 'OTP_DELIVERY_NOT_CONFIGURED',
+          error:
+            'Email verification delivery is not configured on this server. Connect the standalone Stock Apps Script backend to send one-time verification codes.',
+        });
+        return;
+      }
+
+      const issued = issueLoginOtpChallenge(liveUser.userId, cleanEmail);
+      if (!issued.ok) {
+        res.status(429).json({
+          ok: false,
+          code: issued.code,
+          retryAfterSeconds: issued.retryAfterSeconds,
+          error: issued.error,
+        });
+        return;
+      }
+
+      try {
+        const mailRes = await fetch(webhookUrl, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            email: cleanEmail,
+            userName: liveUser.userName,
+            otp: issued.otp,
+            expiresInMinutes: Math.round(issued.expiresInSeconds / 60),
+          }),
+          redirect: 'error',
+          signal: AbortSignal.timeout(15000),
+        });
+        if (!mailRes.ok) {
+          throw new Error(`Mail webhook returned HTTP ${mailRes.status}`);
+        }
+      } catch {
+        discardLoginOtpChallenge(cleanEmail);
+        await runWithDbLock((db) => {
+          appendAuditLog(db, {
+            userId: liveUser.userId,
+            userName: liveUser.userName,
+            action: 'OTP_EMAIL_FAILED',
+            entityType: 'Security',
+            entityId: liveUser.userId,
+            details: 'Failed to deliver verification code email via configured webhook',
+          });
+        }).catch(() => {});
+        res.status(502).json({
+          ok: false,
+          code: 'OTP_SEND_FAILED',
+          error: 'Unable to send verification code email right now. Please contact the Administrator.',
+        });
+        return;
+      }
+
+      await runWithDbLock((db) => {
+        appendAuditLog(db, {
+          userId: liveUser.userId,
+          userName: liveUser.userName,
+          action: 'OTP_SENT',
+          entityType: 'UserPermissions',
+          entityId: liveUser.userId,
+          details: 'Sent one-time verification code to registered official email',
+        });
+      }).catch(() => {});
+
+      res.json({
+        ok: true,
+        email: cleanEmail,
+        expiresInSeconds: issued.expiresInSeconds,
+        cooldownSeconds: issued.cooldownSeconds,
+        message: `A 6-digit verification code has been sent to ${cleanEmail}.`,
+      });
+    } catch (err) {
+      res.status(500).json({
+        error: (err as Error).message || 'Unable to process verification code request.',
+      });
+    }
+  });
+
+  // Step 2: Verify 6-digit Email OTP and issue HttpOnly session cookie
+  // Both /api/auth/verify-otp and /api/auth/login enforce OTP verification (never bare email).
+  const handleVerifyOtpLoginRoute = async (req: AuthedRequest, res: Response) => {
+    try {
+      const { email, otp, verificationCode, rememberMe } = (req.body || {}) as {
         email?: string;
+        otp?: string;
+        verificationCode?: string;
         rememberMe?: boolean;
       };
       const cleanEmail = String(email || '').trim().toLowerCase();
       if (!cleanEmail) {
-        res.status(400).json({ error: 'A valid registered email address is required.' });
+        res.status(400).json({
+          error: AUTH_ERROR_MESSAGES.INVALID_DOMAIN,
+          code: 'EMAIL_REQUIRED',
+        });
         return;
       }
 
@@ -1112,26 +1387,23 @@ async function startServer() {
       }
 
       clearFailedLoginAttempts(domainRateKey);
-      const creds = loadCredentials();
-      const outcome = await runWithDbLock((db) => {
-        const now = new Date().toISOString();
-        let liveUser = (db.users || []).find(
-          (u) => u.email.trim().toLowerCase() === cleanEmail,
-        );
+      const providedOtp = String(otp ?? verificationCode ?? '').trim();
+      if (!/^\d{6}$/.test(providedOtp)) {
+        res.status(400).json({
+          ok: false,
+          code: 'OTP_REQUIRED',
+          error:
+            'Please enter the 6-digit verification code sent to your official @magicbusindia.org email ID.',
+        });
+        return;
+      }
 
-        if (liveUser && liveUser.activeStatus === 'Inactive') {
-          appendAuditLog(db, {
-            userId: liveUser.userId,
-            userName: liveUser.userName,
-            action: 'LOGIN_DENIED_INACTIVE',
-            entityType: 'UserPermissions',
-            entityId: liveUser.userId,
-            details: 'Blocked sign-in attempt by Inactive user',
-          });
-          return { blockedInactive: true as const, blockedUnregistered: false as const };
-        }
-
-        if (!liveUser) {
+      const dbSnapshot = loadDatabase();
+      const preUser = (dbSnapshot.users || []).find(
+        (u) => u.email.trim().toLowerCase() === cleanEmail,
+      );
+      if (!preUser) {
+        await runWithDbLock((db) => {
           appendAuditLog(db, {
             userId: 'UNKNOWN',
             userName: cleanEmail,
@@ -1140,18 +1412,113 @@ async function startServer() {
             entityId: cleanEmail,
             details: 'Blocked sign-in attempt: email is not registered in User Permissions',
           });
+        }).catch(() => {});
+        res.status(403).json({
+          error: AUTH_ERROR_MESSAGES.NOT_AUTHORIZED,
+          code: 'USER_NOT_REGISTERED',
+        });
+        return;
+      }
+      if (preUser.activeStatus === 'Inactive') {
+        await runWithDbLock((db) => {
+          appendAuditLog(db, {
+            userId: preUser.userId,
+            userName: preUser.userName,
+            action: 'LOGIN_DENIED_INACTIVE',
+            entityType: 'UserPermissions',
+            entityId: preUser.userId,
+            details: 'Blocked sign-in attempt by Inactive user',
+          });
+        }).catch(() => {});
+        res.status(403).json({
+          error: AUTH_ERROR_MESSAGES.INACTIVE,
+          code: 'ACCOUNT_INACTIVE',
+        });
+        return;
+      }
+
+      const roleNorm = normalizeUserRole(preUser.role);
+      const permNorm = normalizePermissionLevel(preUser.permission, preUser.role);
+      const assignedLoc = String(preUser.location || '').trim();
+      if (!assignedLoc && !(roleNorm === 'Admin' && permNorm === 'Full Access')) {
+        res.status(403).json({
+          error: AUTH_ERROR_MESSAGES.LOCATION_REQUIRED,
+          code: 'LOCATION_REQUIRED',
+        });
+        return;
+      }
+
+      const gasUrl = String(dbSnapshot.settings?.appsScriptWebAppUrl || DEFAULT_STOCK_GAS_URL).trim();
+      if (isValidStockGasUrl(gasUrl)) {
+        const gasRes = await postGasPublicAuthAction(gasUrl, 'verifyLoginOtp', {
+          email: cleanEmail,
+          otp: providedOtp,
+        });
+        if (!gasRes.ok) {
+          const code = String(gasRes.code || 'OTP_INVALID');
+          const status = code === 'OTP_LOCKED' ? 429 : code === 'OTP_REQUIRED' ? 400 : 401;
+          res.status(status).json({
+            ok: false,
+            code,
+            error: String(gasRes.error || 'Verification failed. Please request a new code.'),
+          });
+          return;
+        }
+        const gasSession = gasRes.session as { token?: string; expiresAt?: number } | undefined;
+        if (gasSession?.token) {
+          gasSessionTokenCache.set(`${gasUrl}::${cleanEmail}`, {
+            token: String(gasSession.token),
+            expiresAt:
+              typeof gasSession.expiresAt === 'number'
+                ? gasSession.expiresAt
+                : Date.now() + 5 * 60 * 60 * 1000,
+          });
+        }
+      } else {
+        const otpCheck = verifyLoginOtpChallenge(preUser.userId, cleanEmail, providedOtp);
+        if (!otpCheck.ok) {
+          await runWithDbLock((db) => {
+            appendAuditLog(db, {
+              userId: preUser.userId,
+              userName: preUser.userName,
+              action: 'OTP_VERIFY_FAILED',
+              entityType: 'Security',
+              entityId: preUser.userId,
+              details: otpCheck.error,
+            });
+          }).catch(() => {});
+          const status =
+            otpCheck.code === 'OTP_LOCKED' ? 429 : otpCheck.code === 'OTP_REQUIRED' ? 400 : 401;
+          res.status(status).json({
+            ok: false,
+            code: otpCheck.code,
+            error: otpCheck.error,
+          });
+          return;
+        }
+      }
+
+      const creds = loadCredentials();
+      const outcome = await runWithDbLock((db) => {
+        const now = new Date().toISOString();
+        const liveUser = (db.users || []).find(
+          (u) => u.email.trim().toLowerCase() === cleanEmail,
+        );
+        if (!liveUser) {
           return { blockedUnregistered: true as const, blockedInactive: false as const };
+        }
+        if (liveUser.activeStatus === 'Inactive') {
+          return { blockedInactive: true as const, blockedUnregistered: false as const };
         }
 
         liveUser.lastLoginTime = now;
-
         appendAuditLog(db, {
           userId: liveUser.userId,
           userName: liveUser.userName,
           action: 'USER_LOGIN',
           entityType: 'UserPermissions',
           entityId: liveUser.userId,
-          details: `Signed in via official @magicbusindia.org email (${liveUser.role})`,
+          details: `Signed in via verified email OTP (${liveUser.role})`,
         });
 
         return {
@@ -1192,7 +1559,10 @@ async function startServer() {
     } catch (err) {
       res.status(401).json({ error: (err as Error).message || 'Authentication failed.' });
     }
-  });
+  };
+
+  app.post('/api/auth/verify-otp', handleVerifyOtpLoginRoute);
+  app.post('/api/auth/login', handleVerifyOtpLoginRoute);
 
   app.post('/api/auth/logout', async (req: AuthedRequest, res) => {
     const authCheck = authenticateSessionRequest(req, loadDatabase);

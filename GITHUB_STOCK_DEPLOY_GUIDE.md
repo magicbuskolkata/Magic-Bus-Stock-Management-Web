@@ -36,7 +36,6 @@ Open **Repository → Settings → Secrets and variables → Actions → Variabl
 | --- | --- | --- |
 | `VITE_STOCK_GAS_URL` | `https://script.google.com/macros/s/YOUR_DEPLOYMENT_ID/exec` | Yes (recommended) |
 | `VITE_BASE_PATH` | `/Magic-Bus-Stock-Management/` | Optional (defaults to `/Magic-Bus-Stock-Management/`) |
-| `VITE_GOOGLE_OAUTH_CLIENT_ID` | `<client-id>.apps.googleusercontent.com` | Optional (for Google ID token verification) |
 
 > **Never add `STOCK_GAS_SHARED_SECRET`, `GEMINI_API_KEY`, Google Sheet IDs, or private Drive Folder IDs to GitHub Pages build variables.**
 
@@ -44,7 +43,7 @@ Open **Repository → Settings → Secrets and variables → Actions → Variabl
 
 ## Step 3: Enable GitHub Pages
 
-> **GitHub Free Plan Notice:** On a **GitHub Free** account, GitHub Pages requires a **public** repository. If you must keep the repository private, either upgrade to GitHub Pro/Team/Enterprise or deploy `./dist-stock` to Cloudflare Pages / Netlify / internal HTTPS hosting. Because `./dist-stock` contains **zero** secrets, credentials, or private Sheet/Folder IDs (and all data endpoints require verified registered-email sign-in with an active User Access record), publishing the static frontend is safe once `REQUIRE_GOOGLE_ID_TOKEN=true` is enabled in `Stock_Code.gs`.
+> **GitHub Free Plan Notice:** On a **GitHub Free** account, GitHub Pages requires a **public** repository. If you must keep the repository private, either upgrade to GitHub Pro/Team/Enterprise or deploy `./dist-stock` to Cloudflare Pages / Netlify / internal HTTPS hosting. Because `./dist-stock` contains **zero** secrets, credentials, or private Sheet/Folder IDs (and all data endpoints require verified `@magicbusindia.org` Email OTP sign-in with an active `User Permissions` record — no Google ID Token required), publishing the static frontend is safe.
 
 1. Open **Repository → Settings → Pages**.
 2. Under **Build and deployment → Source**, choose **`GitHub Actions`**.
@@ -82,7 +81,7 @@ If an older repository ever tracked `data/`, `.env`, credentials, or Budget file
 
 | Feature | Supported Directly on GitHub Pages? | Notes |
 | --- | --- | --- |
-| Login / Logout / Expiring Sessions | Yes | Validates against active `User Access` rows in `Stock Register`; supports **Sign in with Google** when `VITE_GOOGLE_OAUTH_CLIENT_ID` is set; token stays in JS memory only. |
+| Login / Logout / Expiring Sessions | Yes | Validates `@magicbusindia.org` against active `User Permissions` rows in `Stock Register` using single-use 6-digit Email OTP via `MailApp` (no Google ID Token required); token stays in JS memory only. |
 | All Masters CRUD (Category, Item, Variant, Project, Unit, Employee, Location) | Yes | Direct `POST` (`text/plain`) to `Stock_Code.gs`. |
 | Opening Stock, Inwards/GRN, Outwards/Issue, Inter-Project Transfers | Yes | Uses Apps Script `LockService`, `clientRequestId` duplicate protection, and server-side RBAC. |
 | Stock Register, Stock Summary, Location Stock, Reports | Yes | Calculated directly from live `Stock Register`. |

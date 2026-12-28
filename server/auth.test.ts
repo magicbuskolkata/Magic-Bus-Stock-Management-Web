@@ -11,6 +11,7 @@ import {
   buildClearSessionCookieHeader,
   buildSessionCookieHeader,
   clearFailedLoginAttempts,
+  clearLoginOtpStoreForTests,
   createPersistentSession,
   createRequireAuthMiddleware,
   formatStaffNameFromEmail,
@@ -18,6 +19,7 @@ import {
   hashSessionToken,
   isAllowedStockEmail,
   isRateLimitedLogin,
+  issueLoginOtpChallenge,
   loadCredentials,
   loadSessions,
   needsInitialAdminSetup,
@@ -32,6 +34,7 @@ import {
   sanitizeDatabaseForClient,
   setUserPasswordHash,
   validatePasswordStrength,
+  verifyLoginOtpChallenge,
   verifyPasscode,
   verifyUserCredentials,
   type AuthedRequest,
@@ -359,3 +362,66 @@ test('passwordless setup check, credential storage, and database sanitization wo
     }
   });
 });
+
+test('email OTP challenges enforce 6-digit format, cooldown, expiry, 5-attempt lockout, and single-use replay protection', () => {
+  clearLoginOtpStoreForTests();
+  const baseNow = 10_000_000;
+
+  // Issue OTP
+  const issued = issueLoginOtpChallenge('USR-001', 'admin@magicbusindia.org', baseNow);
+  assert.equal(issued.ok, true);
+  if (!issued.ok) return;
+  assert.match(issued.otp, /^\d{6}$/);
+
+  // Cooldown enforced within 45s
+  const cooldown = issueLoginOtpChallenge('USR-001', 'admin@magicbusindia.org', baseNow + 10_000);
+  assert.equal(cooldown.ok, false);
+  if (!cooldown.ok) {
+    assert.equal(cooldown.code, 'OTP_COOLDOWN');
+    assert.ok(cooldown.retryAfterSeconds > 0);
+  }
+
+  // Malformed OTP rejected
+  assert.equal(verifyLoginOtpChallenge('USR-001', 'admin@magicbusindia.org', 'abc', baseNow + 1000).ok, false);
+
+  // User mismatch burns OTP immediately
+  const wrongUser = verifyLoginOtpChallenge('USR-999', 'admin@magicbusindia.org', issued.otp, baseNow + 1000);
+  assert.equal(wrongUser.ok, false);
+  assert.equal(
+    verifyLoginOtpChallenge('USR-001', 'admin@magicbusindia.org', issued.otp, baseNow + 2000).ok,
+    false,
+  );
+
+  // Re-issue after cooldown & verify single-use consumption
+  const issued2 = issueLoginOtpChallenge('USR-001', 'admin@magicbusindia.org', baseNow + 50_000);
+  assert.equal(issued2.ok, true);
+  if (!issued2.ok) return;
+  assert.equal(verifyLoginOtpChallenge('USR-001', 'admin@magicbusindia.org', issued2.otp, baseNow + 55_000).ok, true);
+  const replay = verifyLoginOtpChallenge('USR-001', 'admin@magicbusindia.org', issued2.otp, baseNow + 56_000);
+  assert.equal(replay.ok, false);
+  if (!replay.ok) assert.equal(replay.code, 'OTP_EXPIRED');
+
+  // 5-attempt lockout
+  const issued3 = issueLoginOtpChallenge('USR-002', 'manager@magicbusindia.org', baseNow + 100_000);
+  assert.equal(issued3.ok, true);
+  if (!issued3.ok) return;
+  const wrongCode = issued3.otp === '000000' ? '111111' : '000000';
+  for (let i = 0; i < 4; i++) {
+    const res = verifyLoginOtpChallenge('USR-002', 'manager@magicbusindia.org', wrongCode, baseNow + 101_000 + i);
+    assert.equal(res.ok, false);
+    if (!res.ok) assert.equal(res.code, 'OTP_INVALID');
+  }
+  const locked = verifyLoginOtpChallenge('USR-002', 'manager@magicbusindia.org', wrongCode, baseNow + 102_000);
+  assert.equal(locked.ok, false);
+  if (!locked.ok) assert.equal(locked.code, 'OTP_LOCKED');
+  assert.equal(verifyLoginOtpChallenge('USR-002', 'manager@magicbusindia.org', issued3.otp, baseNow + 103_000).ok, false);
+
+  // Expiry after 10 min
+  const issued4 = issueLoginOtpChallenge('USR-003', 'viewer@magicbusindia.org', baseNow + 200_000);
+  assert.equal(issued4.ok, true);
+  if (!issued4.ok) return;
+  const expired = verifyLoginOtpChallenge('USR-003', 'viewer@magicbusindia.org', issued4.otp, baseNow + 200_000 + 11 * 60 * 1000);
+  assert.equal(expired.ok, false);
+  if (!expired.ok) assert.equal(expired.code, 'OTP_EXPIRED');
+});
+

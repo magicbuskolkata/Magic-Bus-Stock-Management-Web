@@ -62,16 +62,14 @@ Open **Project Settings → Script Properties**:
 
 | Property | Required? | Purpose |
 | --- | --- | --- |
-| `REQUIRE_GOOGLE_ID_TOKEN` | Recommended for public GitHub Pages | Set to `true` to verify staff identity via Google Identity Services ID tokens (`https://oauth2.googleapis.com/tokeninfo`) with issuer + audience checks. Fails closed if `GOOGLE_OAUTH_CLIENT_ID` is unset. |
-| `GOOGLE_OAUTH_CLIENT_ID` | Required if `REQUIRE_GOOGLE_ID_TOKEN=true` | Your Google Cloud OAuth 2.0 Web Client ID to verify token audience (`aud`). |
 | `SPREADSHEET_ID` | Optional | Defaults to `16UoxX3x2w8dfgNYvKt5UHyl7U1aT8b6nXtMMQd_o-UA`. Override only if migrating to a new authorised `Stock Register` spreadsheet. |
 | `DATABASE_FOLDER_ID` | Optional | Defaults to `1FWGj9sxWXLRKD-5Ywio7Ml3-CjLrwdJA`. Override only if migrating to a new authorised Stock `Database` Drive folder. |
 | `GEMINI_API_KEY` | Optional | Enables AI-based PO/Dispatch PDF extraction inside Apps Script. Without it, Drive OCR fallback is attempted if Drive Advanced Service is enabled. |
 | `STOCK_GAS_SHARED_SECRET` | Only for Express server proxy | Leave **unset** for standalone GitHub Pages mode. Never put this value in frontend JS or GitHub files. |
 | `ALLOW_DIRECT_BROWSER_LOGIN` | Optional | Only set to `true` if you configure `STOCK_GAS_SHARED_SECRET` for an Express server **and** still want direct GitHub Pages login on the same deployment. |
 
-> **Important Security Note on Direct Email-Only Login:**
-> If `REQUIRE_GOOGLE_ID_TOKEN` is **not** enabled on a public GitHub Pages deployment, anyone who knows a registered user email could submit it directly to the Web App URL (`Who has access: Anyone`). For stronger production protection on GitHub Pages, enable `REQUIRE_GOOGLE_ID_TOKEN=true` with a Google Cloud OAuth Web Client ID, or restrict access through an authenticated server proxy.
+> **Email One-Time Verification Code (OTP) Authentication:**
+> Google ID Token verification is **not** required. Every sign-in verifies the user's official `@magicbusindia.org` email against an `Active` row in `User Permissions`, emails a single-use 6-digit verification code via built-in **`MailApp.sendEmail()`**, stores only its salted SHA-256 hash in `CacheService` (10-minute expiry, max 5 attempts, 45-second resend cooldown), and issues an expiring 6-hour session token only after successful verification. Approve the Apps Script **Send email** permission when prompted after updating `Stock_Code.gs`.
 
 ---
 
@@ -79,9 +77,9 @@ Open **Project Settings → Script Properties**:
 
 1. Click **Deploy → New deployment** (or **Manage deployments → Edit → New version** on updates).
 2. Type: **Web app**
-3. Description: `Standalone Stock Management Backend v2.1 (User Permissions & LBAC)`
+3. Description: `Standalone Stock Management Backend v2.1 (Email OTP, User Permissions & LBAC)`
 4. **Execute as:** `Me` (the owner of `Stock Register` and the Drive folders)
-5. **Who has access:** `Anyone` (all endpoints except `login`/`logout` enforce valid expiring session tokens, instant revocation via `REVOKED_BEFORE_`, strict `@magicbusindia.org` domain check, live `User Permissions` status, module permissions, and Location-Based Access Control)
+5. **Who has access:** `Anyone` (all endpoints except `requestLoginOtp`, `verifyLoginOtp`, `login`, and `logout` enforce valid expiring session tokens, instant revocation via `REVOKED_BEFORE_`, strict `@magicbusindia.org` domain check, live `User Permissions` status, module permissions, and Location-Based Access Control)
 6. Click **Deploy** and copy the **`/exec`** Web App URL (do **not** use `/dev`).
 
 ---
@@ -98,9 +96,11 @@ Open **Project Settings → Script Properties**:
 ## Step 6: Verification Checklist After Deployment
 
 1. Confirm unauthenticated `GET <exec-url>?action=bootstrap` returns `ok: false` (`Authentication required...`).
-2. Confirm `POST <exec-url>` with `{"action":"login","email":"user@gmail.com"}` returns `ok: false` (`DOMAIN_NOT_ALLOWED`: `"Please use your official @magicbusindia.org email ID."`).
-3. Confirm `POST <exec-url>` with `{"action":"login","email":"unregistered@magicbusindia.org"}` returns `ok: false` (`USER_NOT_REGISTERED`) and adds zero rows to `User Permissions`.
-4. Confirm `POST <exec-url>` with a registered Active `@magicbusindia.org` email returns `ok: true`, `session.token`, and `session.expiresAt`.
-5. Confirm `POST <exec-url>` with `{"action":"stockHealth","token":"<token>"}` returns `ok: true`, `matchedSheetCount: 19`, and `folderVerified: true`.
-6. Confirm `POST <exec-url>` with `{"action":"logout","token":"<token>"}` invalidates the token immediately.
-7. Confirm deactivating or changing a user's Role/Permission/Location immediately revokes their active session.
+2. Confirm `POST <exec-url>` with `{"action":"requestLoginOtp","email":"user@gmail.com"}` returns `ok: false` (`DOMAIN_NOT_ALLOWED`: `"Please use your official @magicbusindia.org email ID."`).
+3. Confirm `POST <exec-url>` with `{"action":"requestLoginOtp","email":"unregistered@magicbusindia.org"}` returns `ok: false` (`USER_NOT_REGISTERED`) and adds zero rows to `User Permissions`.
+4. Confirm `POST <exec-url>` with `{"action":"login","email":"<active-admin>@magicbusindia.org"}` (without OTP) returns `ok: false` (`OTP_REQUIRED`).
+5. Confirm `POST <exec-url>` with `{"action":"requestLoginOtp","email":"<active-admin>@magicbusindia.org"}` sends a 6-digit code to that inbox (and never returns the code in JSON).
+6. Confirm `POST <exec-url>` with `{"action":"verifyLoginOtp","email":"<active-admin>@magicbusindia.org","otp":"<code>"}` returns `ok: true`, `session.token`, and `session.expiresAt`, and reusing the same code fails immediately.
+7. Confirm `POST <exec-url>` with `{"action":"stockHealth","token":"<token>"}` returns `ok: true`, `matchedSheetCount: 19`, and `folderVerified: true`.
+8. Confirm `POST <exec-url>` with `{"action":"logout","token":"<token>"}` invalidates the token immediately.
+9. Confirm deactivating or changing a user's Role/Permission/Location immediately revokes their active session.

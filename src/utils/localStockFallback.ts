@@ -310,7 +310,12 @@ export function handleBrowserStockRequest<T>(
   const upper = method.toUpperCase();
   const db = loadBrowserStockDb();
 
-  if (cleanPath === '/api/auth/login' && upper === 'POST') {
+  if (
+    (cleanPath === '/api/auth/login' ||
+      cleanPath === '/api/auth/request-otp' ||
+      cleanPath === '/api/auth/verify-otp') &&
+    upper === 'POST'
+  ) {
     throw new BrowserApiError(
       'Staff sign-in requires the authenticated server endpoint.',
       401,
