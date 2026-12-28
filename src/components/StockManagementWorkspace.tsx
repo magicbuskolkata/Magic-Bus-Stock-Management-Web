@@ -233,7 +233,7 @@ export function StockManagementWorkspace({
       setSettingsLockPromptOpen(false);
       setSettingsPasswordInput('');
       setSettingsPasswordVisible(false);
-      onSelectSection('settings');
+      onSelectSection(activeSection === 'users' ? 'users' : 'settings');
     } catch (err) {
       setSettingsPasswordError((err as Error).message || 'Unable to verify password.');
     } finally {
@@ -646,11 +646,14 @@ export function StockManagementWorkspace({
       id: 'settings',
       label: 'Settings',
       icon: Settings,
-      isActive: activeSection === 'settings',
+      isActive: activeSection === 'settings' || activeSection === 'users',
       locked: !settingsUnlocked,
       onClick: handleRequestSettingsAccess,
     },
   ];
+
+  const canViewUserManagement =
+    canUserManageUsers(sessionUser) || canUserAccessModule(sessionUser, 'audit', 'read');
 
   const secondaryNavItems: Array<{
     key: StockNavKey;
@@ -666,9 +669,6 @@ export function StockManagementWorkspace({
     { key: 'location-master', label: 'Location Master', icon: MapPin },
     { key: 'employee-master', label: 'Employee Master', icon: FolderKanban },
     { key: 'documents', label: 'Documents', icon: FileArchive },
-    ...(canUserManageUsers(sessionUser) || canUserAccessModule(sessionUser, 'audit', 'read')
-      ? [{ key: 'users' as StockNavKey, label: 'User Access Management', icon: Users }]
-      : []),
   ];
 
   const isSecondaryActive = secondaryNavItems.some(
@@ -1262,20 +1262,52 @@ export function StockManagementWorkspace({
               />
             )}
             {activeSection === 'documents' && <DocumentRegisterView db={db} />}
-            {activeSection === 'users' && (
-              <UsersManagementView
-                db={db}
-                userRole={operatorRole}
-                currentUser={sessionUser}
-                currentUserId={sessionUser.userId}
-                onRefresh={loadBootstrap}
-                onNotify={notify}
-              />
-            )}
-            {activeSection === 'settings' &&
+            {(activeSection === 'settings' || activeSection === 'users') &&
               (settingsUnlocked ? (
                 <div className="space-y-4">
-                  <div className="flex justify-end">
+                  <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[#DFE6EF] bg-white px-3 py-2.5 shadow-xs">
+                    <div role="tablist" aria-label="Settings sections" className="flex flex-wrap items-center gap-1.5">
+                      <button
+                        type="button"
+                        role="tab"
+                        aria-selected={activeSection !== 'users' || !canViewUserManagement}
+                        onClick={() => onSelectSection('settings')}
+                        className={`inline-flex items-center gap-2 rounded-lg px-3.5 py-2 text-xs font-bold transition-colors ${
+                          activeSection !== 'users' || !canViewUserManagement
+                            ? 'bg-[#0B2E59] text-white shadow-xs'
+                            : 'text-[#334155] hover:bg-[#F1F5F9] hover:text-[#0B2E59]'
+                        }`}
+                      >
+                        <Settings
+                          className={`h-3.5 w-3.5 ${
+                            activeSection !== 'users' || !canViewUserManagement
+                              ? 'text-[#F5B800]'
+                              : 'text-[#64748B]'
+                          }`}
+                        />
+                        Settings &amp; Backup
+                      </button>
+                      {canViewUserManagement && (
+                        <button
+                          type="button"
+                          role="tab"
+                          aria-selected={activeSection === 'users'}
+                          onClick={() => onSelectSection('users')}
+                          className={`inline-flex items-center gap-2 rounded-lg px-3.5 py-2 text-xs font-bold transition-colors ${
+                            activeSection === 'users'
+                              ? 'bg-[#0B2E59] text-white shadow-xs'
+                              : 'text-[#334155] hover:bg-[#F1F5F9] hover:text-[#0B2E59]'
+                          }`}
+                        >
+                          <Users
+                            className={`h-3.5 w-3.5 ${
+                              activeSection === 'users' ? 'text-[#F5B800]' : 'text-[#64748B]'
+                            }`}
+                          />
+                          User Access Management
+                        </button>
+                      )}
+                    </div>
                     <button
                       type="button"
                       onClick={() => {
@@ -1289,13 +1321,24 @@ export function StockManagementWorkspace({
                       Lock Settings
                     </button>
                   </div>
-                  <SettingsView
-                    db={db}
-                    userRole={operatorRole}
-                    currentUser={sessionUser}
-                    onRefresh={loadBootstrap}
-                    onNotify={notify}
-                  />
+                  {activeSection === 'users' && canViewUserManagement ? (
+                    <UsersManagementView
+                      db={db}
+                      userRole={operatorRole}
+                      currentUser={sessionUser}
+                      currentUserId={sessionUser.userId}
+                      onRefresh={loadBootstrap}
+                      onNotify={notify}
+                    />
+                  ) : (
+                    <SettingsView
+                      db={db}
+                      userRole={operatorRole}
+                      currentUser={sessionUser}
+                      onRefresh={loadBootstrap}
+                      onNotify={notify}
+                    />
+                  )}
                 </div>
               ) : (
                 <div className="mx-auto mt-10 max-w-md rounded-2xl border border-[#DFE6EF] bg-white p-8 text-center shadow-sm">
@@ -1304,7 +1347,7 @@ export function StockManagementWorkspace({
                   </div>
                   <h2 className="text-lg font-extrabold text-[#0B2E59]">Settings Locked</h2>
                   <p className="mt-1.5 text-xs text-[#64748B]">
-                    Enter the password to access System Settings.
+                    Enter the password to access System Settings and User Access Management.
                   </p>
                   <button
                     type="button"
