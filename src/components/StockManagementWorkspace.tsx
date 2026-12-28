@@ -10,11 +10,14 @@ import {
   CheckCircle2,
   ChevronLeft,
   ChevronRight,
+  Eye,
+  EyeOff,
   FileArchive,
   FolderKanban,
   Home,
   Layers,
   LayoutDashboard,
+  Lock,
   LogOut,
   MapPin,
   Menu,
@@ -28,6 +31,7 @@ import {
   X,
 } from 'lucide-react';
 import type { OperatorIdentity, StockDatabase } from '../types/inventory';
+import { verifySettingsPassword } from '../utils/settingsLock';
 import { canUserAccessModule, canUserManageUsers } from '../utils/userPermissions';
 import {
   ApiError,
@@ -181,6 +185,61 @@ export function StockManagementWorkspace({
   const [moreModulesOpen, setMoreModulesOpen] = useState(false);
   const [initialReportKey, setInitialReportKey] = useState<ReportKey | undefined>(undefined);
   const [signingOut, setSigningOut] = useState(false);
+  const [settingsUnlocked, setSettingsUnlocked] = useState(false);
+  const [settingsLockPromptOpen, setSettingsLockPromptOpen] = useState(false);
+  const [settingsPasswordInput, setSettingsPasswordInput] = useState('');
+  const [settingsPasswordVisible, setSettingsPasswordVisible] = useState(false);
+  const [settingsPasswordError, setSettingsPasswordError] = useState<string | null>(null);
+  const [settingsVerifying, setSettingsVerifying] = useState(false);
+
+  const openSettingsLockPrompt = useCallback(() => {
+    setSettingsPasswordInput('');
+    setSettingsPasswordVisible(false);
+    setSettingsPasswordError(null);
+    setSettingsLockPromptOpen(true);
+  }, []);
+
+  const handleCloseSettingsLockPrompt = useCallback(() => {
+    setSettingsLockPromptOpen(false);
+    setSettingsPasswordInput('');
+    setSettingsPasswordVisible(false);
+    setSettingsPasswordError(null);
+  }, []);
+
+  const handleRequestSettingsAccess = useCallback(() => {
+    setTransferTabActive(false);
+    if (settingsUnlocked) {
+      onSelectSection('settings');
+      return;
+    }
+    openSettingsLockPrompt();
+  }, [onSelectSection, openSettingsLockPrompt, settingsUnlocked]);
+
+  const handleUnlockSettingsSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!settingsPasswordInput) {
+      setSettingsPasswordError('Please enter the Settings password.');
+      return;
+    }
+    setSettingsVerifying(true);
+    setSettingsPasswordError(null);
+    try {
+      const ok = await verifySettingsPassword(settingsPasswordInput);
+      if (!ok) {
+        setSettingsPasswordError('Incorrect password. Please try again.');
+        return;
+      }
+      setSettingsUnlocked(true);
+      setSettingsLockPromptOpen(false);
+      setSettingsPasswordInput('');
+      setSettingsPasswordVisible(false);
+      onSelectSection('settings');
+    } catch (err) {
+      setSettingsPasswordError((err as Error).message || 'Unable to verify password.');
+    } finally {
+      setSettingsVerifying(false);
+    }
+  };
 
   const handleOpenTransferTab = useCallback(
     (transferNumber: string) => {
@@ -276,6 +335,9 @@ export function StockManagementWorkspace({
 
   const handleLogoutClick = async () => {
     setSigningOut(true);
+    setSettingsUnlocked(false);
+    setSettingsLockPromptOpen(false);
+    setSettingsPasswordInput('');
     setDb(null);
     try {
       await onLogout();
@@ -522,6 +584,7 @@ export function StockManagementWorkspace({
     label: string;
     icon: typeof LayoutDashboard;
     isActive: boolean;
+    locked?: boolean;
     onClick: () => void;
   }> = [
     {
@@ -584,10 +647,8 @@ export function StockManagementWorkspace({
       label: 'Settings',
       icon: Settings,
       isActive: activeSection === 'settings',
-      onClick: () => {
-        setTransferTabActive(false);
-        onSelectSection('settings');
-      },
+      locked: !settingsUnlocked,
+      onClick: handleRequestSettingsAccess,
     },
   ];
 
@@ -760,16 +821,17 @@ export function StockManagementWorkspace({
             <nav aria-label="Stock Workspace Navigation" className="space-y-1">
               {primaryNavItems.map((item) => {
                 const Icon = item.icon;
+                const isLocked = 'locked' in item && Boolean(item.locked);
                 return (
                   <button
                     key={item.id}
                     type="button"
                     onClick={item.onClick}
-                    aria-label={item.label}
-                    title={item.label}
+                    aria-label={isLocked ? `${item.label} (Locked)` : item.label}
+                    title={isLocked ? `${item.label} (Password required)` : item.label}
                     aria-current={item.isActive ? 'page' : undefined}
                     className={`flex w-full items-center gap-2.5 rounded-lg px-3 py-2.5 text-left text-xs transition-colors ${
-                      sidebarCollapsed ? 'justify-center px-1.5' : ''
+                      sidebarCollapsed ? 'justify-center px-1.5 relative' : ''
                     } ${
                       item.isActive
                         ? 'bg-[#F5B800] font-bold text-[#082B50] shadow-xs'
@@ -781,7 +843,21 @@ export function StockManagementWorkspace({
                         item.isActive ? 'text-[#082B50]' : 'text-[#FEF6E0]/85'
                       }`}
                     />
-                    {!sidebarCollapsed && <span className="truncate">{item.label}</span>}
+                    {!sidebarCollapsed && (
+                      <span className="flex-1 truncate">{item.label}</span>
+                    )}
+                    {isLocked && (
+                      <Lock
+                        aria-hidden="true"
+                        className={
+                          sidebarCollapsed
+                            ? 'absolute right-1.5 top-1.5 h-2.5 w-2.5 text-[#F5B800]'
+                            : `h-3.5 w-3.5 shrink-0 ${
+                                item.isActive ? 'text-[#082B50]/80' : 'text-[#F5B800]'
+                              }`
+                        }
+                      />
+                    )}
                   </button>
                 );
               })}
@@ -898,6 +974,7 @@ export function StockManagementWorkspace({
                 <nav aria-label="Stock Mobile Navigation" className="space-y-1">
                   {primaryNavItems.map((item) => {
                     const Icon = item.icon;
+                    const isLocked = 'locked' in item && Boolean(item.locked);
                     return (
                       <button
                         key={item.id}
@@ -917,7 +994,15 @@ export function StockManagementWorkspace({
                             item.isActive ? 'text-[#082B50]' : 'text-[#FEF6E0]/85'
                           }`}
                         />
-                        <span>{item.label}</span>
+                        <span className="flex-1">{item.label}</span>
+                        {isLocked && (
+                          <Lock
+                            aria-hidden="true"
+                            className={`h-3.5 w-3.5 shrink-0 ${
+                              item.isActive ? 'text-[#082B50]/80' : 'text-[#F5B800]'
+                            }`}
+                          />
+                        )}
                       </button>
                     );
                   })}
@@ -1187,15 +1272,50 @@ export function StockManagementWorkspace({
                 onNotify={notify}
               />
             )}
-            {activeSection === 'settings' && (
-              <SettingsView
-                db={db}
-                userRole={operatorRole}
-                currentUser={sessionUser}
-                onRefresh={loadBootstrap}
-                onNotify={notify}
-              />
-            )}
+            {activeSection === 'settings' &&
+              (settingsUnlocked ? (
+                <div className="space-y-4">
+                  <div className="flex justify-end">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSettingsUnlocked(false);
+                        notify('success', 'Settings locked.');
+                        onSelectSection('dashboard');
+                      }}
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-[#CBD5E1] bg-white px-3 py-1.5 text-xs font-semibold text-[#0B2E59] shadow-xs transition-colors hover:border-[#0B2E59] hover:bg-[#F8FAFC]"
+                    >
+                      <Lock className="h-3.5 w-3.5 text-[#0B2E59]" />
+                      Lock Settings
+                    </button>
+                  </div>
+                  <SettingsView
+                    db={db}
+                    userRole={operatorRole}
+                    currentUser={sessionUser}
+                    onRefresh={loadBootstrap}
+                    onNotify={notify}
+                  />
+                </div>
+              ) : (
+                <div className="mx-auto mt-10 max-w-md rounded-2xl border border-[#DFE6EF] bg-white p-8 text-center shadow-sm">
+                  <div className="mx-auto mb-4 flex h-12 w-12 items-center justify-center rounded-xl bg-[#0B2E59] text-[#F5B800]">
+                    <Lock className="h-6 w-6" />
+                  </div>
+                  <h2 className="text-lg font-extrabold text-[#0B2E59]">Settings Locked</h2>
+                  <p className="mt-1.5 text-xs text-[#64748B]">
+                    Enter the password to access System Settings.
+                  </p>
+                  <button
+                    type="button"
+                    onClick={openSettingsLockPrompt}
+                    className="mt-5 inline-flex items-center gap-2 rounded-lg bg-[#0B2E59] px-4 py-2 text-xs font-bold text-white transition-colors hover:bg-[#12417A]"
+                  >
+                    <Lock className="h-3.5 w-3.5 text-[#F5B800]" />
+                    Enter Password to Unlock
+                  </button>
+                </div>
+              ))}
             </Suspense>
           </main>
 
@@ -1208,6 +1328,108 @@ export function StockManagementWorkspace({
           </footer>
         </div>
       </div>
+
+      {/* Password Lock Modal for Settings */}
+      {settingsLockPromptOpen && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-[#082B50]/55 p-4 backdrop-blur-[2px]"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="settings-lock-title"
+          onClick={handleCloseSettingsLockPrompt}
+        >
+          <div
+            className="w-full max-w-sm rounded-2xl border border-[#DFE6EF] bg-white p-6 shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="mb-4 flex items-start justify-between gap-3">
+              <div className="flex items-center gap-3">
+                <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-[#0B2E59] text-[#F5B800]">
+                  <Lock className="h-5 w-5" />
+                </div>
+                <div>
+                  <h2 id="settings-lock-title" className="text-base font-extrabold text-[#0B2E59]">
+                    Settings Locked
+                  </h2>
+                  <p className="text-xs text-[#64748B]">
+                    Enter password to unlock Settings.
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={handleCloseSettingsLockPrompt}
+                aria-label="Close password dialog"
+                className="rounded-lg p-1 text-[#64748B] hover:bg-[#F1F5F9] hover:text-[#0B2E59]"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <form onSubmit={handleUnlockSettingsSubmit} className="space-y-4">
+              <div>
+                <label
+                  htmlFor="settings-unlock-password"
+                  className="mb-1.5 block text-xs font-semibold text-[#0F2942]"
+                >
+                  Settings Password
+                </label>
+                <div className="relative">
+                  <input
+                    id="settings-unlock-password"
+                    type={settingsPasswordVisible ? 'text' : 'password'}
+                    autoFocus
+                    autoComplete="off"
+                    value={settingsPasswordInput}
+                    onChange={(e) => {
+                      setSettingsPasswordInput(e.target.value);
+                      if (settingsPasswordError) setSettingsPasswordError(null);
+                    }}
+                    placeholder="Enter password"
+                    className="w-full rounded-lg border border-[#CBD5E1] bg-white py-2.5 pl-3 pr-10 text-sm text-[#0F2942] outline-none transition-colors focus:border-[#0B2E59] focus:ring-2 focus:ring-[#0B2E59]/15"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setSettingsPasswordVisible((v) => !v)}
+                    aria-label={settingsPasswordVisible ? 'Hide password' : 'Show password'}
+                    className="absolute right-2.5 top-1/2 -translate-y-1/2 rounded p-1 text-[#64748B] hover:text-[#0B2E59]"
+                  >
+                    {settingsPasswordVisible ? (
+                      <EyeOff className="h-4 w-4" />
+                    ) : (
+                      <Eye className="h-4 w-4" />
+                    )}
+                  </button>
+                </div>
+                {settingsPasswordError && (
+                  <p role="alert" className="mt-2 flex items-center gap-1.5 text-xs font-medium text-[#DC2626]">
+                    <AlertCircle className="h-3.5 w-3.5 shrink-0" />
+                    <span>{settingsPasswordError}</span>
+                  </p>
+                )}
+              </div>
+
+              <div className="flex items-center justify-end gap-2 pt-1">
+                <button
+                  type="button"
+                  onClick={handleCloseSettingsLockPrompt}
+                  className="rounded-lg border border-[#CBD5E1] bg-white px-4 py-2 text-xs font-semibold text-[#334155] hover:bg-[#F8FAFC]"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={settingsVerifying}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-[#0B2E59] px-4 py-2 text-xs font-bold text-white transition-colors hover:bg-[#12417A] disabled:opacity-60"
+                >
+                  <Lock className="h-3.5 w-3.5 text-[#F5B800]" />
+                  {settingsVerifying ? 'Checking...' : 'Unlock Settings'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
     </div>
   );
 }
