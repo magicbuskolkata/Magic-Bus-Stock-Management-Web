@@ -157,6 +157,8 @@ interface StockManagementWorkspaceProps {
   onLogout: () => Promise<void>;
 }
 
+const BUDGET_DASHBOARD_HOME_URL = 'https://magicbuskolkata.github.io/Budget-Dashboard/';
+
 export function StockManagementWorkspace({
   sessionUser,
   activeSection,
@@ -740,7 +742,7 @@ export function StockManagementWorkspace({
           <button
             type="button"
             onClick={() => {
-              window.location.assign('https://magicbuskolkata.github.io/Budget-Dashboard/');
+              window.location.assign(BUDGET_DASHBOARD_HOME_URL);
             }}
             aria-label="Home"
             title="Go to Budget Dashboard"
@@ -821,6 +823,22 @@ export function StockManagementWorkspace({
 
             {/* Primary Mockup Navigation Items */}
             <nav aria-label="Stock Workspace Navigation" className="space-y-1">
+              <button
+                type="button"
+                onClick={() => {
+                  window.location.assign(BUDGET_DASHBOARD_HOME_URL);
+                }}
+                aria-label="Digital Workspace"
+                title="Go to Budget Dashboard"
+                className={`mb-2 flex w-full items-center gap-2.5 rounded-lg border border-[#F5B800]/60 bg-[#F5B800]/15 px-3 py-2.5 text-left text-xs font-bold text-[#F5B800] transition-colors hover:border-[#F5B800] hover:bg-[#F5B800]/25 ${
+                  sidebarCollapsed ? 'justify-center px-1.5' : ''
+                }`}
+              >
+                <Home className="h-4 w-4 shrink-0 text-[#F5B800]" />
+                {!sidebarCollapsed && (
+                  <span className="flex-1 truncate">Digital Workspace</span>
+                )}
+              </button>
               {primaryNavItems.map((item) => {
                 const Icon = item.icon;
                 const isLocked = 'locked' in item && Boolean(item.locked);
@@ -974,6 +992,19 @@ export function StockManagementWorkspace({
                 </div>
 
                 <nav aria-label="Stock Mobile Navigation" className="space-y-1">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setMobileMenuOpen(false);
+                      window.location.assign(BUDGET_DASHBOARD_HOME_URL);
+                    }}
+                    aria-label="Digital Workspace"
+                    title="Go to Budget Dashboard"
+                    className="mb-2 flex w-full items-center gap-2.5 rounded-lg border border-[#F5B800]/60 bg-[#F5B800]/15 px-3 py-2.5 text-left text-xs font-bold text-[#F5B800] transition-colors hover:border-[#F5B800] hover:bg-[#F5B800]/25"
+                  >
+                    <Home className="h-4 w-4 shrink-0 text-[#F5B800]" />
+                    <span className="flex-1 truncate">Digital Workspace</span>
+                  </button>
                   {primaryNavItems.map((item) => {
                     const Icon = item.icon;
                     const isLocked = 'locked' in item && Boolean(item.locked);
