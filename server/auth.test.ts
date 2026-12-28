@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import type { Request } from 'express';
-import { createSeedDatabase } from '../src/data/seedDatabase';
+import { createSeedDatabase } from '../src/data/seedDatabase.ts';
 import {
   STOCK_AUTH_REQUIRED_MESSAGE,
   authenticateSessionRequest,

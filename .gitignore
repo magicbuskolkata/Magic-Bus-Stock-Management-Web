@@ -1,10 +1,10 @@
 node_modules/
 build/
-dist/
-dist-stock/
-dist-budget/
+/dist/
+/dist-stock/
+/dist-budget/
 coverage/
-data/
+/data/
 server.js
 *.zip
 .DS_Store

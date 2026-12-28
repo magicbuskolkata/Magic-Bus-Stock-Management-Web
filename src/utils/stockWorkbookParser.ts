@@ -3,7 +3,7 @@ import {
   STOCK_DATABASE_FOLDER_ID,
   STOCK_SPREADSHEET_ID,
   createSeedDatabase,
-} from '../data/seedDatabase';
+} from '../data/seedDatabase.ts';
 import type {
   ActiveStatus,
   AuditLogEntry,

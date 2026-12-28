@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { createSeedDatabase } from '../src/data/seedDatabase';
+import { createSeedDatabase } from '../src/data/seedDatabase.ts';
 import {
   DEFAULT_STOCK_GAS_URL,
   STOCK_DATABASE_FOLDER_ID,

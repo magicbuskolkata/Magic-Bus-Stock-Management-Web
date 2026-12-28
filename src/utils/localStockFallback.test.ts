@@ -8,7 +8,7 @@ import {
   handleBrowserStockRequestAsync,
 } from './localStockFallback';
 import { buildWorkbookBytesFromSheetsValueRanges } from './stockWorkbookParser';
-import { createSeedDatabase } from '../data/seedDatabase';
+import { createSeedDatabase } from '../data/seedDatabase.ts';
 
 test('browser fallback handles bootstrap, item creation, opening stock, GRN, and outward dispatch validation', () => {
   const bootstrap = handleBrowserStockRequest<{ items: unknown[]; projects: unknown[] }>('/api/bootstrap', 'GET');
