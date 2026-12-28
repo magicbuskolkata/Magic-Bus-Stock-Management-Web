@@ -17,8 +17,7 @@
  *                   getInwardsStock, getOutwardsStock, getInterProjectTransfers,
  *                   getStockSummary, getStockLedger, getReports, getDocument,
  *                   getAuditLogs, validateDatabase
- *   - POST actions: health, stockHealth, requestLoginOtp, verifyLoginOtp,
- *                   login, logout, me, bootstrap,
+ *   - POST actions: health, stockHealth, login, logout, me, bootstrap,
  *                   getInstructions, getSchema, getStockSummary,
  *                   refreshStockSummary, getVariantStock, getLocationStock,
  *                   getAuditLogs, createItem, updateItem, getVariants,
@@ -38,17 +37,13 @@
  *                   validateDatabase, backupAndValidate
  *
  * Security Model:
- *   - Strict official @magicbusindia.org email accounts ONLY.
- *   - Requires an existing Active row in the "User Permissions" sheet.
- *   - Identity verified via a single-use 6-digit One-Time Verification Code (OTP)
- *     emailed to the registered @magicbusindia.org address via MailApp.sendEmail.
- *   - Google ID Token verification is NOT required.
- *   - Only salted SHA-256 OTP hashes are stored temporarily in CacheService
- *     (10-minute expiry, max 5 verification attempts, 45-second resend cooldown).
- *   - Never exposes OTP codes, passwords, or session tokens in sheets or logs.
+ *   - Strict official @magicbusindia.org email accounts ONLY (normalized lowercase).
+ *   - No verification code (OTP) and no Google ID Token required for sign-in.
+ *   - Verifies email availability, Status = Active, Location, Role, and Permission
+ *     directly from the "User Permissions" sheet in "Stock Register".
  *   - Never auto-creates Administrator (or any) accounts for unregistered emails.
  *   - Server-side role, permission, module, and mandatory Location checks
- *     enforced on every read/write action.
+ *     enforced directly from "User Permissions" on every read/write action.
  *   - Expiring session tokens stored in CacheService (6-hour TTL) and checked
  *     against live User Permissions status/role/location/revocation timestamp
  *     on every authenticated call.
@@ -59,7 +54,7 @@
  *
  * Deployment Settings:
  *   - Execute as: Me (Owner of Stock Register sheet & Drive folders)
- *   - Who has access: Anyone (all endpoints except OTP login/logout require valid auth)
+ *   - Who has access: Anyone (all endpoints except login/logout require valid auth)
  * ============================================================================
  */
 
@@ -960,12 +955,9 @@ function doPost(e) {
       return jsonResponse_(stockHandleHealthCheck_());
     }
 
-    // Staff auth (Email OTP verification — no Google ID Token required)
-    if (action === 'requestLoginOtp') {
-      return jsonResponse_(handleRequestLoginOtp_(ss, payload));
-    }
-    if (action === 'verifyLoginOtp' || action === 'login') {
-      return jsonResponse_(handleVerifyLoginOtp_(ss, payload));
+    // Staff auth (checks official email, Active status, Location, Role & Permission directly from "User Permissions" sheet)
+    if (action === 'login') {
+      return jsonResponse_(handleLogin_(ss, payload));
     }
     if (action === 'logout') {
       return jsonResponse_(handleLogout_(payload.token));
@@ -1485,40 +1477,6 @@ function isDirectBrowserLoginAllowed_() {
   return !getConfiguredGasSharedSecret_();
 }
 
-const OTP_CONFIG_ = {
-  TTL_SECONDS: 600,          // 10 minutes
-  MAX_ATTEMPTS: 5,           // Lock & delete OTP after 5 wrong tries
-  RESEND_COOLDOWN_SEC: 45,   // 45 seconds between sends
-  MAX_REQUESTS_PER_WINDOW: 5,
-  RATE_WINDOW_SEC: 900,      // 15 minutes
-};
-
-function sha256HexGas_(input) {
-  const bytes = Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256, String(input || ''));
-  let hex = '';
-  for (let i = 0; i < bytes.length; i++) {
-    const v = (bytes[i] + 256) % 256;
-    hex += (v < 16 ? '0' : '') + v.toString(16);
-  }
-  return hex;
-}
-
-function generateSixDigitOtpGas_() {
-  const rawHash = sha256HexGas_(
-    Utilities.getUuid() + ':' + Utilities.getUuid() + ':' + Date.now()
-  );
-  const num = parseInt(rawHash.slice(0, 8), 16) % 900000;
-  return String(100000 + num);
-}
-
-function otpCacheKey_(emailLower) {
-  return 'OTP_' + sha256HexGas_(emailLower).slice(0, 32);
-}
-
-function otpRateKey_(emailLower) {
-  return 'OTPRATE_' + sha256HexGas_(emailLower).slice(0, 32);
-}
-
 function validateUserForLogin_(ss, emailLower) {
   if (!emailLower) {
     return { ok: false, code: 'EMAIL_REQUIRED', error: AUTH_MESSAGES_.INVALID_DOMAIN };
@@ -1866,135 +1824,7 @@ function getSessionRevokedBefore_(userId) {
   return isNaN(num) ? 0 : num;
 }
 
-function handleRequestLoginOtp_(ss, payload) {
-  const hasServerSecret = hasValidGasSharedSecret_(payload && payload.sharedSecret);
-  if (!hasServerSecret && !isDirectBrowserLoginAllowed_()) {
-    return {
-      ok: false,
-      code: 'DIRECT_LOGIN_DISABLED',
-      error: 'Authentication required. Direct public login is disabled for this deployment.',
-    };
-  }
-
-  const emailLower = String((payload && payload.email) || '').trim().toLowerCase();
-  const check = validateUserForLogin_(ss, emailLower);
-  if (!check.ok) return check;
-
-  const cache = CacheService.getScriptCache();
-  const nowMs = Date.now();
-  const rateKey = otpRateKey_(emailLower);
-  let rateList = [];
-  try {
-    const rawRate = cache.get(rateKey);
-    if (rawRate) {
-      rateList = JSON.parse(rawRate).filter(function (ts) {
-        return nowMs - Number(ts) < OTP_CONFIG_.RATE_WINDOW_SEC * 1000;
-      });
-    }
-  } catch (e) {
-    rateList = [];
-  }
-
-  if (rateList.length > 0) {
-    const lastSent = Number(rateList[rateList.length - 1]);
-    const elapsedSec = Math.floor((nowMs - lastSent) / 1000);
-    if (elapsedSec < OTP_CONFIG_.RESEND_COOLDOWN_SEC) {
-      const waitSec = OTP_CONFIG_.RESEND_COOLDOWN_SEC - elapsedSec;
-      return {
-        ok: false,
-        code: 'OTP_COOLDOWN',
-        retryAfterSeconds: waitSec,
-        error: 'Please wait ' + waitSec + ' seconds before requesting another verification code.',
-      };
-    }
-  }
-
-  if (rateList.length >= OTP_CONFIG_.MAX_REQUESTS_PER_WINDOW) {
-    appendAudit_(
-      ss,
-      { userId: check.matched.userId, userName: check.matched.userName },
-      'OTP_RATE_LIMITED',
-      'Security',
-      check.matched.userId,
-      'Exceeded OTP request limit for ' + emailLower
-    );
-    return {
-      ok: false,
-      code: 'RATE_LIMITED',
-      error: 'Too many verification code requests. Please wait 15 minutes and try again.',
-    };
-  }
-
-  const otpCode = generateSixDigitOtpGas_();
-  const salt = Utilities.getUuid();
-  const otpHash = sha256HexGas_(salt + ':' + otpCode);
-  const expiresAt = nowMs + OTP_CONFIG_.TTL_SECONDS * 1000;
-
-  try {
-    MailApp.sendEmail({
-      to: emailLower,
-      subject: 'Magic Bus Stock Management — Your Login Verification Code',
-      body:
-        'Hello ' + (check.matched.userName || 'Team Member') + ',\n\n' +
-        'Your one-time verification code to sign in to the Magic Bus Stock Management System is:\n\n' +
-        '    ' + otpCode + '\n\n' +
-        'This code expires in 10 minutes and can be used only once.\n' +
-        'If you did not request this code, please ignore this email or contact your Administrator.\n\n' +
-        '— Magic Bus India Foundation Stock Management System',
-    });
-  } catch (mailErr) {
-    appendAudit_(
-      ss,
-      { userId: check.matched.userId, userName: check.matched.userName },
-      'OTP_EMAIL_FAILED',
-      'Security',
-      check.matched.userId,
-      'Failed to send verification code email'
-    );
-    return {
-      ok: false,
-      code: 'OTP_SEND_FAILED',
-      error: 'Unable to send verification code email right now. Please contact the Administrator.',
-    };
-  }
-
-  // Store ONLY salted SHA-256 hash — NEVER raw OTP code
-  cache.put(
-    otpCacheKey_(emailLower),
-    JSON.stringify({
-      userId: check.matched.userId,
-      email: emailLower,
-      salt: salt,
-      otpHash: otpHash,
-      issuedAt: nowMs,
-      expiresAt: expiresAt,
-      attempts: 0,
-    }),
-    OTP_CONFIG_.TTL_SECONDS
-  );
-
-  rateList.push(nowMs);
-  cache.put(rateKey, JSON.stringify(rateList), OTP_CONFIG_.RATE_WINDOW_SEC);
-
-  appendAudit_(
-    ss,
-    { userId: check.matched.userId, userName: check.matched.userName },
-    'OTP_SENT',
-    'UserAccount',
-    check.matched.userId,
-    'Sent one-time verification code to registered official email'
-  );
-
-  return {
-    ok: true,
-    email: emailLower,
-    expiresInSeconds: OTP_CONFIG_.TTL_SECONDS,
-    cooldownSeconds: OTP_CONFIG_.RESEND_COOLDOWN_SEC,
-    message: 'A 6-digit verification code has been sent to ' + emailLower + '.',
-  };
-}
-
-function handleVerifyLoginOtp_(ss, payload) {
+function handleLogin_(ss, payload) {
   const hasServerSecret = hasValidGasSharedSecret_(payload && payload.sharedSecret);
 
   if (!hasServerSecret && !isDirectBrowserLoginAllowed_()) {
@@ -2008,102 +1838,6 @@ function handleVerifyLoginOtp_(ss, payload) {
   const emailLower = String((payload && payload.email) || '').trim().toLowerCase();
   const check = validateUserForLogin_(ss, emailLower);
   if (!check.ok) return check;
-
-  // Require OTP verification for every browser sign-in (never trust bare email).
-  if (!hasServerSecret) {
-    const providedOtp = String((payload && (payload.otp || payload.verificationCode)) || '').trim();
-    if (!providedOtp || !/^\d{6}$/.test(providedOtp)) {
-      return {
-        ok: false,
-        code: 'OTP_REQUIRED',
-        error: 'Please enter the 6-digit verification code sent to your official @magicbusindia.org email ID.',
-      };
-    }
-
-    const cache = CacheService.getScriptCache();
-    const key = otpCacheKey_(emailLower);
-    const rawRecord = cache.get(key);
-    if (!rawRecord) {
-      return {
-        ok: false,
-        code: 'OTP_EXPIRED',
-        error: 'Verification code has expired or was not requested. Please request a new code.',
-      };
-    }
-
-    let record;
-    try {
-      record = JSON.parse(rawRecord);
-    } catch (e) {
-      cache.remove(key);
-      return {
-        ok: false,
-        code: 'OTP_EXPIRED',
-        error: 'Verification code is invalid. Please request a new code.',
-      };
-    }
-
-    if (!record || !record.expiresAt || Date.now() >= Number(record.expiresAt)) {
-      cache.remove(key);
-      return {
-        ok: false,
-        code: 'OTP_EXPIRED',
-        error: 'Verification code has expired. Please request a new code.',
-      };
-    }
-
-    if (String(record.userId || '') !== String(check.matched.userId) || String(record.email || '') !== emailLower) {
-      cache.remove(key);
-      return {
-        ok: false,
-        code: 'OTP_INVALID',
-        error: 'Verification code does not match this account. Please request a new code.',
-      };
-    }
-
-    const attempts = Number(record.attempts || 0);
-    if (attempts >= OTP_CONFIG_.MAX_ATTEMPTS) {
-      cache.remove(key);
-      return {
-        ok: false,
-        code: 'OTP_LOCKED',
-        error: 'Maximum verification attempts exceeded. Please request a new verification code.',
-      };
-    }
-
-    const actualHash = sha256HexGas_(String(record.salt || '') + ':' + providedOtp);
-    if (!constantTimeEqual_(actualHash, String(record.otpHash || ''))) {
-      const nextAttempts = attempts + 1;
-      appendAudit_(
-        ss,
-        { userId: check.matched.userId, userName: check.matched.userName },
-        'OTP_VERIFY_FAILED',
-        'Security',
-        check.matched.userId,
-        'Invalid OTP attempt ' + nextAttempts + '/' + OTP_CONFIG_.MAX_ATTEMPTS
-      );
-      if (nextAttempts >= OTP_CONFIG_.MAX_ATTEMPTS) {
-        cache.remove(key);
-        return {
-          ok: false,
-          code: 'OTP_LOCKED',
-          error: 'Maximum verification attempts exceeded. Please request a new verification code.',
-        };
-      }
-      record.attempts = nextAttempts;
-      const remSec = Math.max(10, Math.ceil((Number(record.expiresAt) - Date.now()) / 1000));
-      cache.put(key, JSON.stringify(record), remSec);
-      const remaining = OTP_CONFIG_.MAX_ATTEMPTS - nextAttempts;
-      return {
-        ok: false,
-        code: 'OTP_INVALID',
-        error: 'Invalid verification code. ' + remaining + ' attempt(s) remaining.',
-      };
-    }
-
-    // Single-use OTP: delete immediately upon successful verification
-    cache.remove(key);
-  }
 
   const matched = check.matched;
   const safeRole = check.safeRole;
@@ -2152,7 +1886,7 @@ function handleVerifyLoginOtp_(ss, payload) {
     ttlSeconds
   );
 
-  appendAudit_(ss, signedInUser, 'USER_LOGIN', 'UserAccount', matched.userId, 'Signed in via verified email OTP (' + safeRole + ' / ' + assignedLoc + ')');
+  appendAudit_(ss, signedInUser, 'USER_LOGIN', 'UserAccount', matched.userId, 'Signed in via User Permissions sheet (' + safeRole + ' / ' + safePerm + ' / ' + assignedLoc + ')');
   return {
     ok: true,
     session: {
@@ -2162,10 +1896,6 @@ function handleVerifyLoginOtp_(ss, payload) {
     },
     user: signedInUser,
   };
-}
-
-function handleLogin_(ss, payload) {
-  return handleVerifyLoginOtp_(ss, payload);
 }
 
 function handleLogout_(token) {

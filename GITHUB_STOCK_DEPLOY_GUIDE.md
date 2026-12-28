@@ -43,7 +43,7 @@ Open **Repository → Settings → Secrets and variables → Actions → Variabl
 
 ## Step 3: Enable GitHub Pages
 
-> **GitHub Free Plan Notice:** On a **GitHub Free** account, GitHub Pages requires a **public** repository. If you must keep the repository private, either upgrade to GitHub Pro/Team/Enterprise or deploy `./dist-stock` to Cloudflare Pages / Netlify / internal HTTPS hosting. Because `./dist-stock` contains **zero** secrets, credentials, or private Sheet/Folder IDs (and all data endpoints require verified `@magicbusindia.org` Email OTP sign-in with an active `User Permissions` record — no Google ID Token required), publishing the static frontend is safe.
+> **GitHub Free Plan Notice:** On a **GitHub Free** account, GitHub Pages requires a **public** repository. If you must keep the repository private, either upgrade to GitHub Pro/Team/Enterprise or deploy `./dist-stock` to Cloudflare Pages / Netlify / internal HTTPS hosting. Because `./dist-stock` contains **zero** secrets, credentials, or private Sheet/Folder IDs (and all data endpoints require an active registered `@magicbusindia.org` email verified directly against the `User Permissions` sheet — no OTP or Google ID Token required), publishing the static frontend is safe.
 
 1. Open **Repository → Settings → Pages**.
 2. Under **Build and deployment → Source**, choose **`GitHub Actions`**.
@@ -81,7 +81,7 @@ If an older repository ever tracked `data/`, `.env`, credentials, or Budget file
 
 | Feature | Supported Directly on GitHub Pages? | Notes |
 | --- | --- | --- |
-| Login / Logout / Expiring Sessions | Yes | Validates `@magicbusindia.org` against active `User Permissions` rows in `Stock Register` using single-use 6-digit Email OTP via `MailApp` (no Google ID Token required); token stays in JS memory only. |
+| Login / Logout / Expiring Sessions | Yes | Validates `@magicbusindia.org` availability, `Status = Active`, `Location`, `Role`, and `Permission` directly against the `User Permissions` sheet in `Stock Register` (no OTP or Google ID Token required); token stays in JS memory only. |
 | All Masters CRUD (Category, Item, Variant, Project, Unit, Employee, Location) | Yes | Direct `POST` (`text/plain`) to `Stock_Code.gs`. |
 | Opening Stock, Inwards/GRN, Outwards/Issue, Inter-Project Transfers | Yes | Uses Apps Script `LockService`, `clientRequestId` duplicate protection, and server-side RBAC. |
 | Stock Register, Stock Summary, Location Stock, Reports | Yes | Calculated directly from live `Stock Register`. |

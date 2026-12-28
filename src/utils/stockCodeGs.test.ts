@@ -57,7 +57,6 @@ function createStockGasVm(options?: {
   let uuidSeq = 1;
   let copySeq = 1;
   const createdCopies: Array<{ name: string; folderId: string; id: string }> = [];
-  const sentEmails: Array<{ to: string; subject: string; body: string }> = [];
 
   const folders = new Map<
     string,
@@ -314,15 +313,6 @@ function createStockGasVm(options?: {
         },
       }),
     },
-    MailApp: {
-      sendEmail: (opts: { to: string; subject: string; body: string }) => {
-        sentEmails.push({
-          to: String(opts.to || ''),
-          subject: String(opts.subject || ''),
-          body: String(opts.body || ''),
-        });
-      },
-    },
     Utilities: {
       DigestAlgorithm: { SHA_256: 'SHA_256' },
       computeDigest: (_alg: string, input: string) =>
@@ -415,29 +405,11 @@ function createStockGasVm(options?: {
     return JSON.parse(out.getContent()) as Record<string, unknown>;
   }
 
-  return { sandbox, sheets, cache, props, files, createdCopies, sentEmails, callGet, callPost };
+  return { sandbox, sheets, cache, props, files, createdCopies, callGet, callPost };
 }
 
-function extractOtpFromLastEmail(
-  env: ReturnType<typeof createStockGasVm>,
-  toEmail: string,
-): string {
-  const lower = toEmail.trim().toLowerCase();
-  const matchEmail = [...env.sentEmails].reverse().find((m) => m.to.toLowerCase() === lower);
-  assert.ok(matchEmail, `Expected an OTP email sent to ${lower}`);
-  const m = matchEmail.body.match(/\b(\d{6})\b/);
-  assert.ok(m, `Expected a 6-digit OTP code inside email body for ${lower}`);
-  return m[1];
-}
-
-function loginWithOtp(env: ReturnType<typeof createStockGasVm>, email: string) {
-  const reqRes = env.callPost({ action: 'requestLoginOtp', email });
-  assert.equal(reqRes.ok, true, `OTP request failed for ${email}: ${String(reqRes.error || '')}`);
-  // Never expose raw OTP in HTTP response
-  assert.equal(reqRes.otp, undefined);
-  assert.equal(reqRes.verificationCode, undefined);
-  const otp = extractOtpFromLastEmail(env, email);
-  return env.callPost({ action: 'verifyLoginOtp', email, otp });
+function loginDirect(env: ReturnType<typeof createStockGasVm>, email: string) {
+  return env.callPost({ action: 'login', email });
 }
 
 test('Stock_Code.gs is completely standalone with single doGet/doPost and zero Budget code', () => {
@@ -500,12 +472,8 @@ test('Stock_Code.gs rejects unauthenticated access, Budget scope, non-@magicbusi
     'Your account is currently inactive. Please contact the Administrator.',
   );
 
-  // Registered Active @magicbusindia.org email with uppercase domain normalizes & succeeds via Email OTP
-  const reqUpper = env.callPost({ action: 'requestLoginOtp', email: '  ADMIN@MAGICBUSINDIA.ORG ' });
-  assert.equal(reqUpper.ok, true);
-  assert.equal(reqUpper.email, 'admin@magicbusindia.org');
-  const upperOtp = extractOtpFromLastEmail(env, 'admin@magicbusindia.org');
-  const upperOk = env.callPost({ action: 'verifyLoginOtp', email: '  ADMIN@MAGICBUSINDIA.ORG ', otp: upperOtp });
+  // Registered Active @magicbusindia.org email with uppercase domain normalizes & succeeds directly from User Permissions sheet
+  const upperOk = loginDirect(env, '  ADMIN@MAGICBUSINDIA.ORG ');
   assert.equal(upperOk.ok, true);
   assert.equal((upperOk.user as { email: string }).email, 'admin@magicbusindia.org');
 
@@ -519,16 +487,16 @@ test('Stock_Code.gs rejects unauthenticated access, Budget scope, non-@magicbusi
 test('Stock_Code.gs enforces expiring session tokens, live user revocation, logout, and RBAC', () => {
   const env = createStockGasVm();
 
-  // Admin login via OTP
-  const adminLogin = loginWithOtp(env, 'admin@magicbusindia.org');
+  // Admin login directly via User Permissions sheet
+  const adminLogin = loginDirect(env, 'admin@magicbusindia.org');
   assert.equal(adminLogin.ok, true);
   const adminSession = adminLogin.session as { token: string; expiresAt: number; ttlSeconds: number };
   assert.ok(adminSession.token);
   assert.equal(adminSession.ttlSeconds, 21600);
   assert.ok(adminSession.expiresAt > Date.now());
 
-  // Viewer login via OTP
-  const viewerLogin = loginWithOtp(env, 'viewer@magicbusindia.org');
+  // Viewer login directly via User Permissions sheet
+  const viewerLogin = loginDirect(env, 'viewer@magicbusindia.org');
   assert.equal(viewerLogin.ok, true);
   const viewerToken = (viewerLogin.session as { token: string }).token;
 
@@ -554,7 +522,7 @@ test('Stock_Code.gs enforces expiring session tokens, live user revocation, logo
   assert.equal(env.callPost({ action: 'getReports', token: viewerToken, reportType: 'category-stock' }).ok, true);
 
   // Stock Manager can create items, cannot create users or run DB validation
-  const mgrLogin = loginWithOtp(env, 'manager@magicbusindia.org');
+  const mgrLogin = loginDirect(env, 'manager@magicbusindia.org');
   const mgrToken = (mgrLogin.session as { token: string }).token;
   assert.equal(env.callPost({ action: 'createCategory', token: mgrToken, data: { categoryName: 'Sports Kits' } }).ok, true);
   assert.equal(env.callPost({ action: 'createUser', token: mgrToken, data: { userName: 'No', email: 'no@magicbusindia.org' } }).ok, false);
@@ -585,7 +553,7 @@ test('Stock_Code.gs enforces expiring session tokens, live user revocation, logo
 
 test('Stock_Code.gs User Permissions covers duplicate prevention, LBAC, RBAC, soft-delete, and immediate session revocation', () => {
   const env = createStockGasVm();
-  const adminToken = (loginWithOtp(env, 'admin@magicbusindia.org').session as { token: string }).token;
+  const adminToken = (loginDirect(env, 'admin@magicbusindia.org').session as { token: string }).token;
 
   // Create two locations
   const kolLoc = env.callPost({ action: 'createLocation', token: adminToken, data: { locationName: 'Kolkata Hub', locationCode: 'KOL' } });
@@ -629,8 +597,8 @@ test('Stock_Code.gs User Permissions covers duplicate prevention, LBAC, RBAC, so
   });
   assert.equal(dupCreate.ok, false);
 
-  // Store Officer logs in via OTP
-  const officerToken = (loginWithOtp(env, 'riya.das@magicbusindia.org').session as { token: string }).token;
+  // Store Officer logs in directly from User Permissions sheet
+  const officerToken = (loginDirect(env, 'riya.das@magicbusindia.org').session as { token: string }).token;
 
   // Store Officer CANNOT access User Management
   assert.equal(env.callGet({ action: 'getUsers', token: officerToken }).ok, false);
@@ -684,11 +652,8 @@ test('Stock_Code.gs User Permissions covers duplicate prevention, LBAC, RBAC, so
   assert.equal(afterEditCheck.ok, false);
   assert.match(String(afterEditCheck.error), /revoked|sign in/i);
 
-  // Officer logs back in via OTP (after cooldown window elapsed), then Admin soft-deletes -> token revoked immediately, row preserved as Inactive
-  for (const k of [...env.cache.keys()]) {
-    if (k.startsWith('OTPRATE_')) env.cache.delete(k);
-  }
-  const officerToken2 = (loginWithOtp(env, 'riya.das@magicbusindia.org').session as { token: string }).token;
+  // Officer logs back in directly, then Admin soft-deletes -> token revoked immediately, row preserved as Inactive
+  const officerToken2 = (loginDirect(env, 'riya.das@magicbusindia.org').session as { token: string }).token;
   const deleteRes = env.callPost({ action: 'deleteUser', token: adminToken, userId: officerUser.userId });
   assert.equal(deleteRes.ok, true);
   const afterDeleteCheck = env.callGet({ action: 'me', token: officerToken2 });
@@ -703,82 +668,56 @@ test('Stock_Code.gs User Permissions covers duplicate prevention, LBAC, RBAC, so
   assert.equal(deletedRow!.activeStatus, 'Inactive');
 });
 
-test('Stock_Code.gs removes Google ID token requirement and enforces salted SHA-256 Email OTP verification', () => {
+test('Stock_Code.gs authenticates directly from User Permissions sheet without OTP or Google ID token', () => {
   const rawCode = fs.readFileSync(STOCK_CODE_PATH, 'utf8');
   assert.ok(!/Google ID token is required/i.test(rawCode));
   assert.ok(!/verifyGoogleIdToken_/i.test(rawCode));
   assert.ok(!/REQUIRE_GOOGLE_ID_TOKEN/i.test(rawCode));
+  assert.ok(!/6-digit verification code/i.test(rawCode));
+  assert.ok(!/requestLoginOtp|verifyLoginOtp/i.test(rawCode));
 
   const env = createStockGasVm();
 
-  // Bare email sign-in without OTP MUST be rejected (no Google ID token required either)
-  const bareLogin = env.callPost({ action: 'login', email: 'admin@magicbusindia.org' });
-  assert.equal(bareLogin.ok, false);
-  assert.equal(bareLogin.code, 'OTP_REQUIRED');
+  // External, unregistered, and inactive emails rejected
+  assert.equal(env.callPost({ action: 'login', email: 'user@gmail.com' }).code, 'DOMAIN_NOT_ALLOWED');
+  assert.equal(env.callPost({ action: 'login', email: 'unknown@magicbusindia.org' }).code, 'USER_NOT_REGISTERED');
+  assert.equal(env.callPost({ action: 'login', email: 'inactive@magicbusindia.org' }).code, 'ACCOUNT_INACTIVE');
 
-  // External & unregistered & inactive rejected on requestLoginOtp
-  assert.equal(env.callPost({ action: 'requestLoginOtp', email: 'user@gmail.com' }).code, 'DOMAIN_NOT_ALLOWED');
-  assert.equal(env.callPost({ action: 'requestLoginOtp', email: 'unknown@magicbusindia.org' }).code, 'USER_NOT_REGISTERED');
-  assert.equal(env.callPost({ action: 'requestLoginOtp', email: 'inactive@magicbusindia.org' }).code, 'ACCOUNT_INACTIVE');
-  assert.equal(env.sentEmails.length, 0);
+  // Active non-admin user with blank Location in User Permissions sheet is blocked
+  env.sheets.get('User Permissions')!.appendRow([
+    'USR-099',
+    'No Location Officer',
+    'noloc@magicbusindia.org',
+    '',
+    'Store Officer',
+    'Full Access',
+    'Active',
+    '2026-04-01 09:00:00 IST',
+    'admin@magicbusindia.org',
+    '2026-04-01 09:00:00 IST',
+    'admin@magicbusindia.org',
+    'Missing location check',
+  ]);
+  const noLocRes = env.callPost({ action: 'login', email: 'noloc@magicbusindia.org' });
+  assert.equal(noLocRes.ok, false);
+  assert.equal(noLocRes.code, 'LOCATION_REQUIRED');
 
-  // Request OTP succeeds, sends email via MailApp, and NEVER stores raw OTP in cache or response
-  const req1 = env.callPost({ action: 'requestLoginOtp', email: 'admin@magicbusindia.org' });
-  assert.equal(req1.ok, true);
-  assert.equal(req1.otp, undefined);
-  const otp1 = extractOtpFromLastEmail(env, 'admin@magicbusindia.org');
-  const allCacheValues = [...env.cache.values()].join(' ');
-  assert.ok(!allCacheValues.includes(otp1), 'Raw OTP must NEVER be stored in CacheService');
-  assert.ok(!JSON.stringify(env.sheets.get('Audit Trail')!.rows).includes(otp1), 'Raw OTP must NEVER be logged to Audit Trail');
-
-  // Resend cooldown enforced (45s)
-  const immediateResend = env.callPost({ action: 'requestLoginOtp', email: 'admin@magicbusindia.org' });
-  assert.equal(immediateResend.ok, false);
-  assert.equal(immediateResend.code, 'OTP_COOLDOWN');
-
-  // Valid OTP signs in without any Google ID token and burns OTP immediately (single-use)
-  const verifyOk = env.callPost({ action: 'verifyLoginOtp', email: 'admin@magicbusindia.org', otp: otp1 });
-  assert.equal(verifyOk.ok, true);
-  assert.equal((verifyOk.user as { email: string }).email, 'admin@magicbusindia.org');
-  const replay = env.callPost({ action: 'verifyLoginOtp', email: 'admin@magicbusindia.org', otp: otp1 });
-  assert.equal(replay.ok, false);
-  assert.equal(replay.code, 'OTP_EXPIRED');
-
-  // Wrong OTP locks after 5 attempts
-  const mgrReq = env.callPost({ action: 'requestLoginOtp', email: 'manager@magicbusindia.org' });
-  assert.equal(mgrReq.ok, true);
-  const mgrOtp = extractOtpFromLastEmail(env, 'manager@magicbusindia.org');
-  const wrongOtp = mgrOtp === '000000' ? '111111' : '000000';
-  for (let i = 1; i <= 4; i++) {
-    const r = env.callPost({ action: 'verifyLoginOtp', email: 'manager@magicbusindia.org', otp: wrongOtp });
-    assert.equal(r.ok, false);
-    assert.equal(r.code, 'OTP_INVALID');
-  }
-  const locked = env.callPost({ action: 'verifyLoginOtp', email: 'manager@magicbusindia.org', otp: wrongOtp });
-  assert.equal(locked.ok, false);
-  assert.equal(locked.code, 'OTP_LOCKED');
-  // Even the real code fails once locked
-  assert.equal(env.callPost({ action: 'verifyLoginOtp', email: 'manager@magicbusindia.org', otp: mgrOtp }).ok, false);
-
-  // Expired OTP rejected
-  const viewerReq = env.callPost({ action: 'requestLoginOtp', email: 'viewer@magicbusindia.org' });
-  assert.equal(viewerReq.ok, true);
-  const viewerOtp = extractOtpFromLastEmail(env, 'viewer@magicbusindia.org');
-  for (const [k, v] of env.cache.entries()) {
-    if (k.startsWith('OTP_') && v.includes('viewer@magicbusindia.org')) {
-      const parsed = JSON.parse(v);
-      parsed.expiresAt = Date.now() - 1000;
-      env.cache.set(k, JSON.stringify(parsed));
-    }
-  }
-  const expiredRes = env.callPost({ action: 'verifyLoginOtp', email: 'viewer@magicbusindia.org', otp: viewerOtp });
-  assert.equal(expiredRes.ok, false);
-  assert.equal(expiredRes.code, 'OTP_EXPIRED');
+  // Active registered @magicbusindia.org email signs in directly with Location, Role & Permission read from sheet
+  const loginRes = env.callPost({ action: 'login', email: '  MANAGER@MAGICBUSINDIA.ORG ' });
+  assert.equal(loginRes.ok, true);
+  const loggedUser = loginRes.user as { email: string; location: string; role: string; permission: string };
+  assert.equal(loggedUser.email, 'manager@magicbusindia.org');
+  assert.equal(loggedUser.location, 'Kolkata Hub');
+  assert.equal(loggedUser.role, 'Store Manager');
+  assert.equal(loggedUser.permission, 'Full Access');
+  const session = loginRes.session as { token: string; expiresAt: number };
+  assert.ok(session.token);
+  assert.ok(session.expiresAt > Date.now());
 });
 
 test('Stock_Code.gs blocks duplicate submissions via clientRequestId and paginates list endpoints', () => {
   const env = createStockGasVm();
-  const adminToken = (loginWithOtp(env, 'admin@magicbusindia.org').session as { token: string }).token;
+  const adminToken = (loginDirect(env, 'admin@magicbusindia.org').session as { token: string }).token;
 
   const loc = env.callPost({ action: 'createLocation', token: adminToken, data: { locationName: 'Kolkata Hub', locationCode: 'KOL' } });
   const proj = env.callPost({ action: 'createProject', token: adminToken, data: { projectId: 'PRJ-1', projectName: 'Youth Sports' } });
@@ -833,7 +772,7 @@ test('Stock_Code.gs confines Drive document retrieval strictly to Stock folders'
     },
   });
 
-  const adminToken = (loginWithOtp(env, 'admin@magicbusindia.org').session as { token: string }).token;
+  const adminToken = (loginDirect(env, 'admin@magicbusindia.org').session as { token: string }).token;
   assert.equal(env.callPost({ action: 'getDocument', token: adminToken, fileId: 'DOC_INSIDE' }).ok, true);
   const blocked = env.callPost({ action: 'getDocument', token: adminToken, fileId: 'DOC_OUTSIDE' });
   assert.equal(blocked.ok, false);
@@ -842,7 +781,7 @@ test('Stock_Code.gs confines Drive document retrieval strictly to Stock folders'
 
 test('Stock_Code.gs validateStockDatabase and backupAndValidateDatabase preserve data and add only missing sheets', () => {
   const env = createStockGasVm({ skipSheetNames: ['Location Master'] });
-  const adminToken = (loginWithOtp(env, 'admin@magicbusindia.org').session as { token: string }).token;
+  const adminToken = (loginDirect(env, 'admin@magicbusindia.org').session as { token: string }).token;
 
   // Seed an existing category before running backupAndValidate
   assert.equal(env.callPost({ action: 'createCategory', token: adminToken, data: { categoryName: 'Uniforms' } }).ok, true);
@@ -892,19 +831,10 @@ test('gasBridge direct GitHub Pages transport executes GET/POST/login/logout/CRU
     });
   }) as typeof fetch;
 
-  // Request OTP + Verify OTP via direct POST (text/plain CORS-safe, zero shared secret, zero Google ID token)
-  const reqOtp = await callGasWebApp<{ ok: boolean; email: string }>(
-    fakeUrl,
-    mapRestCallToGasAction('/api/auth/request-otp', 'POST', { email: 'admin@magicbusindia.org' })!,
-    null,
-    undefined,
-    { fetchImpl: mockFetch },
-  );
-  assert.equal(reqOtp.ok, true);
-  const adminOtp = extractOtpFromLastEmail(env, 'admin@magicbusindia.org');
+  // Direct login via POST (text/plain CORS-safe, zero shared secret, zero OTP, zero Google ID token)
   const loginRes = await callGasWebApp<{ session: { token: string }; user: { role: string } }>(
     fakeUrl,
-    mapRestCallToGasAction('/api/auth/verify-otp', 'POST', { email: 'admin@magicbusindia.org', otp: adminOtp })!,
+    mapRestCallToGasAction('/api/auth/login', 'POST', { email: 'admin@magicbusindia.org' })!,
     null,
     undefined,
     { fetchImpl: mockFetch },

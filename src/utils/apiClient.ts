@@ -147,11 +147,7 @@ async function handleDirectGasRequest<T>(
     );
   }
 
-  const isPublicAuthAction =
-    mapped.action === 'requestLoginOtp' ||
-    mapped.action === 'verifyLoginOtp' ||
-    mapped.action === 'login' ||
-    mapped.action === 'logout';
+  const isPublicAuthAction = mapped.action === 'login' || mapped.action === 'logout';
   const token = getGasSessionToken();
 
   if (!isPublicAuthAction && !token) {
@@ -171,14 +167,7 @@ async function handleDirectGasRequest<T>(
       if (unauthorizedHandler) unauthorizedHandler();
       throw new ApiError(message, 401, 'SESSION_INVALID');
     }
-    throw new ApiError(
-      message,
-      mapped.action === 'login' ||
-        mapped.action === 'verifyLoginOtp' ||
-        mapped.action === 'requestLoginOtp'
-        ? 403
-        : 400,
-    );
+    throw new ApiError(message, mapped.action === 'login' ? 403 : 400);
   }
 }
 
@@ -257,13 +246,7 @@ export async function apiRequest<T>(
         ? String((parsed as { code: unknown }).code)
         : undefined;
 
-    if (
-      res.status === 401 &&
-      url !== '/api/auth/login' &&
-      url !== '/api/auth/request-otp' &&
-      url !== '/api/auth/verify-otp' &&
-      url !== '/api/auth/setup'
-    ) {
+    if (res.status === 401 && url !== '/api/auth/login' && url !== '/api/auth/setup') {
       clearClientSessionState();
       if (unauthorizedHandler) {
         unauthorizedHandler();
@@ -301,33 +284,14 @@ export function isAllowedStockEmail(email: string): boolean {
   return isOfficialMagicBusEmail(email);
 }
 
-export interface OtpRequestResponse {
-  ok: boolean;
+export async function loginWithCredentials(payload: {
   email: string;
-  expiresInSeconds: number;
-  cooldownSeconds: number;
-  message: string;
-}
-
-export async function requestLoginOtp(email: string): Promise<OtpRequestResponse> {
-  return apiRequest<OtpRequestResponse>('/api/auth/request-otp', {
-    method: 'POST',
-    body: JSON.stringify({
-      email: String(email || '').trim().toLowerCase(),
-    }),
-  });
-}
-
-export async function verifyLoginOtp(payload: {
-  email: string;
-  otp: string;
   rememberMe?: boolean;
 }): Promise<UserAccount> {
-  const res = await apiRequest<AuthSessionResponse>('/api/auth/verify-otp', {
+  const res = await apiRequest<AuthSessionResponse>('/api/auth/login', {
     method: 'POST',
     body: JSON.stringify({
       email: String(payload.email || '').trim().toLowerCase(),
-      otp: String(payload.otp || '').trim(),
       rememberMe: Boolean(payload.rememberMe),
     }),
   });
@@ -345,18 +309,6 @@ export async function verifyLoginOtp(payload: {
     customModules: res.user.customModules,
   });
   return res.user;
-}
-
-export async function loginWithCredentials(payload: {
-  email: string;
-  otp?: string;
-  rememberMe?: boolean;
-}): Promise<UserAccount> {
-  return verifyLoginOtp({
-    email: payload.email,
-    otp: payload.otp || '',
-    rememberMe: payload.rememberMe,
-  });
 }
 
 export async function logoutStaffSession(): Promise<void> {

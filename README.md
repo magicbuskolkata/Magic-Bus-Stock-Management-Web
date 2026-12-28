@@ -90,7 +90,6 @@ Copy `.env.example` to `.env` for local full-stack runs (never commit `.env`):
 | `VITE_STOCK_GAS_URL` | Build / `public/stock-config.js` | No | Deployed `Stock_Code.gs` `/exec` URL |
 | `GEMINI_API_KEY` | Express server / Apps Script Properties | **Yes** | Optional PDF extraction key |
 | `STOCK_GAS_SHARED_SECRET` | Express server / Apps Script Properties | **Yes** | Optional Express-only proxy secret (leave unset for direct GitHub Pages) |
-| `STOCK_OTP_WEBHOOK_URL` | Express server | **Yes** | Optional HTTPS mail webhook for Express-only OTP delivery when no Apps Script backend is connected |
 | `SPREADSHEET_ID` | Apps Script Script Properties | No | Optional override for existing `Stock Register` Sheet ID |
 | `DATABASE_FOLDER_ID` | Apps Script Script Properties | No | Optional override for existing Stock Database Folder ID |
 

@@ -1,16 +1,13 @@
-import { useEffect, useState } from 'react';
+import { useState } from 'react';
 import {
   AlertCircle,
-  CheckCircle2,
-  KeyRound,
   Lock,
   Mail,
 } from 'lucide-react';
 import type { UserAccount } from '../types/inventory';
 import {
   isAllowedStockEmail,
-  requestLoginOtp,
-  verifyLoginOtp,
+  loginWithCredentials,
 } from '../utils/apiClient';
 
 interface StockLoginViewProps {
@@ -24,28 +21,14 @@ export function StockLoginView({
   restrictionNotice,
   onAuthenticated,
 }: StockLoginViewProps) {
-  const [step, setStep] = useState<'email' | 'otp'>('email');
   const [email, setEmail] = useState('');
-  const [otp, setOtp] = useState('');
   const [rememberMe, setRememberMe] = useState(false);
   const [submitting, setSubmitting] = useState(false);
-  const [resending, setResending] = useState(false);
-  const [cooldownSeconds, setCooldownSeconds] = useState(0);
-  const [infoMsg, setInfoMsg] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
-  useEffect(() => {
-    if (cooldownSeconds <= 0) return;
-    const timer = window.setInterval(() => {
-      setCooldownSeconds((prev) => (prev > 1 ? prev - 1 : 0));
-    }, 1000);
-    return () => window.clearInterval(timer);
-  }, [cooldownSeconds]);
-
-  const handleRequestOtp = async (e: React.FormEvent) => {
+  const handleLoginSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setErrorMsg(null);
-    setInfoMsg(null);
     const cleanEmail = email.trim().toLowerCase();
     if (!isAllowedStockEmail(cleanEmail)) {
       setErrorMsg('Please use your official @magicbusindia.org email ID.');
@@ -54,94 +37,19 @@ export function StockLoginView({
 
     setSubmitting(true);
     try {
-      const res = await requestLoginOtp(cleanEmail);
-      setEmail(cleanEmail);
-      setOtp('');
-      setStep('otp');
-      setCooldownSeconds(Math.max(15, Number(res.cooldownSeconds || 45)));
-      setInfoMsg(
-        res.message || `A 6-digit verification code has been sent to ${cleanEmail}.`,
-      );
-    } catch (err) {
-      setErrorMsg(
-        (err as Error).message ||
-          'Unable to send verification code. Please try again.',
-      );
-    } finally {
-      setSubmitting(false);
-    }
-  };
-
-  const handleResendOtp = async () => {
-    if (cooldownSeconds > 0 || resending) return;
-    setErrorMsg(null);
-    setInfoMsg(null);
-    const cleanEmail = email.trim().toLowerCase();
-    if (!isAllowedStockEmail(cleanEmail)) {
-      setStep('email');
-      setErrorMsg('Please use your official @magicbusindia.org email ID.');
-      return;
-    }
-
-    setResending(true);
-    try {
-      const res = await requestLoginOtp(cleanEmail);
-      setOtp('');
-      setCooldownSeconds(Math.max(15, Number(res.cooldownSeconds || 45)));
-      setInfoMsg(
-        res.message || `A new 6-digit verification code has been sent to ${cleanEmail}.`,
-      );
-    } catch (err) {
-      setErrorMsg(
-        (err as Error).message ||
-          'Unable to resend verification code. Please try again.',
-      );
-    } finally {
-      setResending(false);
-    }
-  };
-
-  const handleVerifyOtp = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setErrorMsg(null);
-    const cleanEmail = email.trim().toLowerCase();
-    const cleanOtp = otp.replace(/\D/g, '').slice(0, 6);
-
-    if (!isAllowedStockEmail(cleanEmail)) {
-      setStep('email');
-      setErrorMsg('Please use your official @magicbusindia.org email ID.');
-      return;
-    }
-    if (!/^\d{6}$/.test(cleanOtp)) {
-      setErrorMsg(
-        'Please enter the 6-digit verification code sent to your official @magicbusindia.org email ID.',
-      );
-      return;
-    }
-
-    setSubmitting(true);
-    try {
-      const user = await verifyLoginOtp({
+      const user = await loginWithCredentials({
         email: cleanEmail,
-        otp: cleanOtp,
         rememberMe,
       });
       onAuthenticated(user);
     } catch (err) {
       setErrorMsg(
         (err as Error).message ||
-          'Invalid or expired verification code. Please try again.',
+          'Unable to verify email address. Please try again.',
       );
     } finally {
       setSubmitting(false);
     }
-  };
-
-  const handleChangeEmail = () => {
-    setStep('email');
-    setOtp('');
-    setInfoMsg(null);
-    setErrorMsg(null);
   };
 
   return (
@@ -206,9 +114,7 @@ export function StockLoginView({
                 </h2>
               </div>
               <p className="mt-2 text-xs text-[#5A6F87]">
-                {step === 'email'
-                  ? 'Sign in with your official @magicbusindia.org email account.'
-                  : 'Enter the 6-digit verification code sent to your official email.'}
+                Sign in with your official @magicbusindia.org email account.
               </p>
             </div>
 
@@ -223,16 +129,6 @@ export function StockLoginView({
               </div>
             )}
 
-            {infoMsg && (
-              <div
-                role="status"
-                className="mt-5 flex items-start gap-2.5 rounded-lg border border-[#16A34A]/30 bg-[#F0FDF4] px-3.5 py-3 text-xs font-medium text-[#166534]"
-              >
-                <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0 text-[#16A34A]" />
-                <span>{infoMsg}</span>
-              </div>
-            )}
-
             {errorMsg && (
               <div
                 role="alert"
@@ -243,123 +139,49 @@ export function StockLoginView({
               </div>
             )}
 
-            {step === 'email' ? (
-              <form onSubmit={handleRequestOtp} className="mt-6 space-y-4">
-                <div>
-                  <label
-                    htmlFor="staff-email"
-                    className="mb-1.5 block text-xs font-semibold text-[#0F2942]"
-                  >
-                    Official Email ID *
-                  </label>
-                  <div className="relative">
-                    <Mail className="pointer-events-none absolute left-3.5 top-3.5 h-4 w-4 text-[#5A6F87]" />
-                    <input
-                      id="staff-email"
-                      type="email"
-                      required
-                      autoComplete="username"
-                      value={email}
-                      onChange={(e) => setEmail(e.target.value)}
-                      placeholder="name@magicbusindia.org"
-                      className="h-11 w-full rounded-lg border border-[#D8E2EE] bg-[#F8FAFD] pl-10 pr-3.5 text-sm text-[#0F2942] placeholder:text-[#5A6F87]/75 focus:border-[#0B2E59] focus:bg-white focus:outline-none focus:ring-2 focus:ring-[#F5B800]/35"
-                    />
-                  </div>
-                </div>
-
-                <div className="flex items-center justify-between pt-0.5">
-                  <label className="inline-flex cursor-pointer items-center gap-2 text-xs text-[#5A6F87]">
-                    <input
-                      type="checkbox"
-                      checked={rememberMe}
-                      onChange={(e) => setRememberMe(e.target.checked)}
-                      className="h-4 w-4 rounded border-[#D8E2EE] text-[#0B2E59] focus:ring-[#0B2E59]"
-                    />
-                    <span>Remember Me</span>
-                  </label>
-                </div>
-
-                <button
-                  type="submit"
-                  disabled={submitting}
-                  className="inline-flex h-11 w-full items-center justify-center gap-2 rounded-lg bg-[#0B2E59] px-4 text-sm font-bold text-white shadow-sm transition-colors hover:bg-[#12417A] disabled:opacity-60"
+            <form onSubmit={handleLoginSubmit} className="mt-6 space-y-4">
+              <div>
+                <label
+                  htmlFor="staff-email"
+                  className="mb-1.5 block text-xs font-semibold text-[#0F2942]"
                 >
-                  <span>{submitting ? 'Sending Code...' : 'Send Verification Code'}</span>
-                </button>
-              </form>
-            ) : (
-              <form onSubmit={handleVerifyOtp} className="mt-6 space-y-4">
-                <div className="flex items-center justify-between rounded-lg border border-[#D8E2EE] bg-[#F8FAFD] px-3.5 py-2.5 text-xs">
-                  <span className="truncate font-semibold text-[#0F2942]" title={email}>
-                    {email}
-                  </span>
-                  <button
-                    type="button"
-                    onClick={handleChangeEmail}
-                    className="ml-3 shrink-0 font-semibold text-[#0B2E59] hover:underline"
-                  >
-                    Change email
-                  </button>
+                  Official Email ID *
+                </label>
+                <div className="relative">
+                  <Mail className="pointer-events-none absolute left-3.5 top-3.5 h-4 w-4 text-[#5A6F87]" />
+                  <input
+                    id="staff-email"
+                    type="email"
+                    required
+                    autoComplete="username"
+                    value={email}
+                    onChange={(e) => setEmail(e.target.value)}
+                    placeholder="name@magicbusindia.org"
+                    className="h-11 w-full rounded-lg border border-[#D8E2EE] bg-[#F8FAFD] pl-10 pr-3.5 text-sm text-[#0F2942] placeholder:text-[#5A6F87]/75 focus:border-[#0B2E59] focus:bg-white focus:outline-none focus:ring-2 focus:ring-[#F5B800]/35"
+                  />
                 </div>
+              </div>
 
-                <div>
-                  <label
-                    htmlFor="staff-otp"
-                    className="mb-1.5 block text-xs font-semibold text-[#0F2942]"
-                  >
-                    6-Digit Verification Code *
-                  </label>
-                  <div className="relative">
-                    <KeyRound className="pointer-events-none absolute left-3.5 top-3.5 h-4 w-4 text-[#5A6F87]" />
-                    <input
-                      id="staff-otp"
-                      type="text"
-                      inputMode="numeric"
-                      autoComplete="one-time-code"
-                      maxLength={6}
-                      required
-                      autoFocus
-                      value={otp}
-                      onChange={(e) => setOtp(e.target.value.replace(/\D/g, '').slice(0, 6))}
-                      placeholder="Enter 6-digit code"
-                      className="h-11 w-full rounded-lg border border-[#D8E2EE] bg-[#F8FAFD] pl-10 pr-3.5 text-sm font-semibold tracking-[0.25em] text-[#0F2942] placeholder:font-normal placeholder:tracking-normal placeholder:text-[#5A6F87]/75 focus:border-[#0B2E59] focus:bg-white focus:outline-none focus:ring-2 focus:ring-[#F5B800]/35"
-                    />
-                  </div>
-                </div>
+              <div className="flex items-center justify-between pt-0.5">
+                <label className="inline-flex cursor-pointer items-center gap-2 text-xs text-[#5A6F87]">
+                  <input
+                    type="checkbox"
+                    checked={rememberMe}
+                    onChange={(e) => setRememberMe(e.target.checked)}
+                    className="h-4 w-4 rounded border-[#D8E2EE] text-[#0B2E59] focus:ring-[#0B2E59]"
+                  />
+                  <span>Remember Me</span>
+                </label>
+              </div>
 
-                <div className="flex items-center justify-between pt-0.5">
-                  <label className="inline-flex cursor-pointer items-center gap-2 text-xs text-[#5A6F87]">
-                    <input
-                      type="checkbox"
-                      checked={rememberMe}
-                      onChange={(e) => setRememberMe(e.target.checked)}
-                      className="h-4 w-4 rounded border-[#D8E2EE] text-[#0B2E59] focus:ring-[#0B2E59]"
-                    />
-                    <span>Remember Me</span>
-                  </label>
-                  <button
-                    type="button"
-                    disabled={cooldownSeconds > 0 || resending}
-                    onClick={handleResendOtp}
-                    className="text-xs font-semibold text-[#0B2E59] hover:underline disabled:cursor-not-allowed disabled:text-[#5A6F87] disabled:no-underline"
-                  >
-                    {resending
-                      ? 'Resending...'
-                      : cooldownSeconds > 0
-                        ? `Resend in ${cooldownSeconds}s`
-                        : 'Resend Code'}
-                  </button>
-                </div>
-
-                <button
-                  type="submit"
-                  disabled={submitting || otp.length !== 6}
-                  className="inline-flex h-11 w-full items-center justify-center gap-2 rounded-lg bg-[#0B2E59] px-4 text-sm font-bold text-white shadow-sm transition-colors hover:bg-[#12417A] disabled:opacity-60"
-                >
-                  <span>{submitting ? 'Verifying...' : 'Verify & Sign In'}</span>
-                </button>
-              </form>
-            )}
+              <button
+                type="submit"
+                disabled={submitting}
+                className="inline-flex h-11 w-full items-center justify-center gap-2 rounded-lg bg-[#0B2E59] px-4 text-sm font-bold text-white shadow-sm transition-colors hover:bg-[#12417A] disabled:opacity-60"
+              >
+                <span>{submitting ? 'Signing In...' : 'Login'}</span>
+              </button>
+            </form>
 
             <div className="mt-8 border-t border-[#E6EDF5] pt-5 text-center space-y-1">
               <p className="text-xs font-bold tracking-wide text-[#0B2E59]">

@@ -20,8 +20,6 @@ test('Every frontend Stock REST operation maps to a standalone Stock_Code.gs han
     body?: Record<string, unknown>;
     expectedAction: string;
   }> = [
-    { method: 'POST', url: '/api/auth/request-otp', body: { email: 'a@magicbusindia.org' }, expectedAction: 'requestLoginOtp' },
-    { method: 'POST', url: '/api/auth/verify-otp', body: { email: 'a@magicbusindia.org', otp: '123456' }, expectedAction: 'verifyLoginOtp' },
     { method: 'POST', url: '/api/auth/login', body: { email: 'a@magicbusindia.org' }, expectedAction: 'login' },
     { method: 'POST', url: '/api/auth/logout', expectedAction: 'logout' },
     { method: 'GET', url: '/api/auth/me', expectedAction: 'me' },

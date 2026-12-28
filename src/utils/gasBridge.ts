@@ -225,12 +225,6 @@ export function mapRestCallToGasAction(
   const [cleanPath, queryString = ''] = path.split('?');
   const searchParams = new URLSearchParams(queryString);
 
-  if (cleanPath === '/api/auth/request-otp' && upper === 'POST') {
-    return { action: 'requestLoginOtp', payload: body || {} };
-  }
-  if (cleanPath === '/api/auth/verify-otp' && upper === 'POST') {
-    return { action: 'verifyLoginOtp', payload: body || {} };
-  }
   if (cleanPath === '/api/auth/login' && upper === 'POST') {
     return { action: 'login', payload: body || {} };
   }
@@ -668,16 +662,7 @@ export function normalizeGasActionResponse<T>(
   action: string,
   json: Record<string, unknown>,
 ): T {
-  if (action === 'requestLoginOtp') {
-    return {
-      ok: true,
-      email: json.email,
-      expiresInSeconds: json.expiresInSeconds,
-      cooldownSeconds: json.cooldownSeconds,
-      message: json.message,
-    } as T;
-  }
-  if (action === 'login' || action === 'verifyLoginOtp') {
+  if (action === 'login') {
     return { ok: true, session: json.session, user: json.user } as T;
   }
   if (action === 'me') {
