@@ -35,12 +35,14 @@ import { verifySettingsPassword } from '../utils/settingsLock';
 import { canUserAccessModule, canUserManageUsers } from '../utils/userPermissions';
 import {
   ApiError,
+  consumePrefetchedBootstrap,
   getGasSessionToken,
   apiRequest,
 } from '../utils/apiClient';
 import {
   getGasConfig,
   hydrateGasConfigFromServer,
+  isStaticGasDeployment,
   setGasConfig,
   testGasWebAppHealth,
   validateGasWebAppUrl,
@@ -288,11 +290,24 @@ export function StockManagementWorkspace({
   const [recoveryUrl, setRecoveryUrl] = useState(() => getGasConfig().url);
   const [recoveringGas, setRecoveringGas] = useState(false);
 
-  const loadBootstrap = useCallback(async () => {
+  const loadBootstrap = useCallback(async (forceFresh = false) => {
     setLoading(true);
     setLoadError(null);
     try {
-      if (typeof window !== 'undefined' && localStorage.getItem('mb_stock_use_gas_backend') === null && localStorage.getItem('mb_use_gas_backend') === null) {
+      if (!forceFresh) {
+        const prefetched = consumePrefetchedBootstrap<StockDatabase>();
+        if (prefetched) {
+          setDb(prefetched);
+          return;
+        }
+      }
+
+      if (
+        !isStaticGasDeployment() &&
+        typeof window !== 'undefined' &&
+        localStorage.getItem('mb_stock_use_gas_backend') === null &&
+        localStorage.getItem('mb_use_gas_backend') === null
+      ) {
         try {
           const conn = await apiRequest<{
             appsScriptWebAppUrl?: string;
@@ -566,7 +581,7 @@ export function StockManagementWorkspace({
 
               <button
                 type="button"
-                onClick={loadBootstrap}
+                onClick={() => loadBootstrap(true)}
                 className="h-9 rounded-lg bg-[#0B2E59] px-4 text-xs font-semibold text-white hover:bg-[#12417A]"
               >
                 Retry Connection
@@ -1228,7 +1243,7 @@ export function StockManagementWorkspace({
               <MastersView
                 db={db}
                 userRole={operatorRole}
-                onRefresh={loadBootstrap}
+                onRefresh={() => loadBootstrap(true)}
                 onNotify={notify}
                 controlledTab={masterControlledTab}
                 onTabChange={(tab) => onSelectSection(REVERSE_MASTER_MAP[tab])}
@@ -1240,7 +1255,7 @@ export function StockManagementWorkspace({
               <OpeningStockView
                 db={db}
                 userRole={operatorRole}
-                onRefresh={loadBootstrap}
+                onRefresh={() => loadBootstrap(true)}
                 onNotify={notify}
               />
             )}
@@ -1248,7 +1263,7 @@ export function StockManagementWorkspace({
               <InwardStockView
                 db={db}
                 userRole={operatorRole}
-                onRefresh={loadBootstrap}
+                onRefresh={() => loadBootstrap(true)}
                 onNotify={notify}
               />
             )}
@@ -1256,7 +1271,7 @@ export function StockManagementWorkspace({
               <OutwardStockView
                 db={db}
                 userRole={operatorRole}
-                onRefresh={loadBootstrap}
+                onRefresh={() => loadBootstrap(true)}
                 onNotify={notify}
                 initialSection={outwardNavTarget?.section}
                 initialFocusQuery={outwardNavTarget?.query}
@@ -1349,7 +1364,7 @@ export function StockManagementWorkspace({
                       userRole={operatorRole}
                       currentUser={sessionUser}
                       currentUserId={sessionUser.userId}
-                      onRefresh={loadBootstrap}
+                      onRefresh={() => loadBootstrap(true)}
                       onNotify={notify}
                     />
                   ) : (
@@ -1357,7 +1372,7 @@ export function StockManagementWorkspace({
                       db={db}
                       userRole={operatorRole}
                       currentUser={sessionUser}
-                      onRefresh={loadBootstrap}
+                      onRefresh={() => loadBootstrap(true)}
                       onNotify={notify}
                     />
                   )}

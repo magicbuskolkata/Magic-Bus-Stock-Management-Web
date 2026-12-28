@@ -663,7 +663,9 @@ export function normalizeGasActionResponse<T>(
   json: Record<string, unknown>,
 ): T {
   if (action === 'login') {
-    return { ok: true, session: json.session, user: json.user } as T;
+    return json.bootstrap !== undefined
+      ? ({ ok: true, session: json.session, user: json.user, bootstrap: json.bootstrap } as T)
+      : ({ ok: true, session: json.session, user: json.user } as T);
   }
   if (action === 'me') {
     return { ok: true, user: json.user } as T;

@@ -35,10 +35,12 @@ interface MockSheet {
   };
   getDataRange(): { getValues(): unknown[][] };
   getRange(r: number, c: number, numRows?: number, numCols?: number): {
+    getValue(): unknown;
     getValues(): unknown[][];
     setValues(vals: unknown[][]): { setFontWeight(w: string): void };
     setValue(val: unknown): void;
     setFontWeight(w: string): void;
+    clearContent(): void;
   };
   clearContents(): void;
 }
@@ -57,6 +59,7 @@ function createStockGasVm(options?: {
   let uuidSeq = 1;
   let copySeq = 1;
   const createdCopies: Array<{ name: string; folderId: string; id: string }> = [];
+  let driveCallCount = 0;
 
   const folders = new Map<
     string,
@@ -192,6 +195,10 @@ function createStockGasVm(options?: {
         getValues: () => (sh.rows.length ? sh.rows.map((r) => [...r]) : [[]]),
       }),
       getRange: (r: number, c: number, numRows = 1, numCols = 1) => ({
+        getValue: () => {
+          const srcRow = sh.rows[r - 1] || [];
+          return srcRow[c - 1] !== undefined ? srcRow[c - 1] : '';
+        },
         getValues: () => {
           const out: unknown[][] = [];
           for (let ri = 0; ri < numRows; ri++) {
@@ -220,6 +227,15 @@ function createStockGasVm(options?: {
           sh.rows[idx][c - 1] = val;
         },
         setFontWeight: () => {},
+        clearContent: () => {
+          for (let ri = 0; ri < numRows; ri++) {
+            const idx = r - 1 + ri;
+            if (!sh.rows[idx]) continue;
+            for (let ci = 0; ci < numCols; ci++) {
+              sh.rows[idx][c - 1 + ci] = '';
+            }
+          }
+        },
       }),
       clearContents: () => {
         sh.rows = [];
@@ -287,10 +303,14 @@ function createStockGasVm(options?: {
     DriveApp: {
       getRootFolder: () => ({ getId: () => 'DRIVE_ROOT', getFoldersByName: () => makeIterator([]) }),
       getFolderById: (id: string) => {
+        driveCallCount++;
         if (!folders.has(id)) throw new Error(`Folder not found: ${id}`);
         return makeFolderObj(id);
       },
-      getFileById: (id: string) => makeFileObj(id),
+      getFileById: (id: string) => {
+        driveCallCount++;
+        return makeFileObj(id);
+      },
     },
     SpreadsheetApp: {
       openById: (id: string) => {
@@ -405,7 +425,18 @@ function createStockGasVm(options?: {
     return JSON.parse(out.getContent()) as Record<string, unknown>;
   }
 
-  return { sandbox, sheets, cache, props, files, createdCopies, callGet, callPost };
+  return {
+    sandbox,
+    sheets,
+    cache,
+    props,
+    files,
+    createdCopies,
+    getDriveCallCount: () => driveCallCount,
+    resetDriveCallCount: () => { driveCallCount = 0; },
+    callGet,
+    callPost,
+  };
 }
 
 function loginDirect(env: ReturnType<typeof createStockGasVm>, email: string) {
@@ -904,3 +935,92 @@ test('gasBridge direct GitHub Pages transport executes GET/POST/login/logout/CRU
   // Verify no request ever hit Express proxy
   assert.ok(seenRequests.every((r) => !r.url.includes('/api/stock-gas-proxy')));
 });
+
+test('Stock_Code.gs login+bootstrap prefetch, DB binding cache, bootstrap cache invalidation, and sequential audit IDs', () => {
+  const env = createStockGasVm();
+
+  // First login verifies DB binding via Drive once and populates DB_BINDING_OK_ cache
+  const firstLogin = env.callPost({ action: 'login', email: 'admin@magicbusindia.org', includeBootstrap: true });
+  assert.equal(firstLogin.ok, true);
+  assert.ok(firstLogin.bootstrap && typeof firstLogin.bootstrap === 'object');
+  const firstDriveCalls = env.getDriveCallCount();
+  assert.ok(firstDriveCalls > 0);
+  const bindingCacheKey = [...env.cache.keys()].find((k) => k.startsWith('DB_BINDING_OK_'));
+  assert.ok(bindingCacheKey);
+  assert.equal(env.cache.get(bindingCacheKey!), '1');
+
+  // Seed two locations and opening stock rows for LBAC check on prefetched bootstrap
+  const adminToken = (firstLogin.session as { token: string }).token;
+  const kolLoc = env.callPost({ action: 'createLocation', token: adminToken, data: { locationName: 'Kolkata Hub', locationCode: 'KOL' } });
+  const delLoc = env.callPost({ action: 'createLocation', token: adminToken, data: { locationName: 'Delhi Store', locationCode: 'DEL' } });
+  const proj = env.callPost({ action: 'createProject', token: adminToken, data: { projectId: 'PRJ-FAST', projectName: 'Fast Login Test' } });
+  const cat = env.callPost({ action: 'createCategory', token: adminToken, data: { categoryName: 'Kits' } });
+  const item = env.callPost({
+    action: 'createItem',
+    token: adminToken,
+    data: { itemCode: 'KT-1', itemName: 'Kit', categoryId: (cat.data as { categoryId: string }).categoryId, categoryName: 'Kits', unit: 'Nos' },
+  });
+  assert.equal(kolLoc.ok, true);
+  assert.equal(delLoc.ok, true);
+  assert.equal(proj.ok, true);
+  assert.equal(item.ok, true);
+
+  const openKol = env.callPost({
+    action: 'addOpeningStock',
+    token: adminToken,
+    data: {
+      openingDate: '2026-04-01',
+      projectId: 'PRJ-FAST',
+      locationId: (kolLoc.data as { locationId: string }).locationId,
+      lines: [{ itemId: (item.data as { itemId: string }).itemId, itemQuantity: 5 }],
+    },
+  });
+  assert.equal(openKol.ok, true, String(openKol.error || ''));
+  const proj2 = env.callPost({ action: 'createProject', token: adminToken, data: { projectId: 'PRJ-FAST-2', projectName: 'Fast Login Test 2' } });
+  assert.equal(proj2.ok, true);
+  const openDel = env.callPost({
+    action: 'addOpeningStock',
+    token: adminToken,
+    data: {
+      openingDate: '2026-04-01',
+      projectId: 'PRJ-FAST-2',
+      locationId: (delLoc.data as { locationId: string }).locationId,
+      lines: [{ itemId: (item.data as { itemId: string }).itemId, itemQuantity: 9 }],
+    },
+  });
+  assert.equal(openDel.ok, true, String(openDel.error || ''));
+
+  // Subsequent request reuses cached DB binding with ZERO Drive calls
+  env.resetDriveCallCount();
+  const mgrLogin = env.callPost({ action: 'login', email: 'manager@magicbusindia.org', includeBootstrap: true });
+  assert.equal(mgrLogin.ok, true);
+  assert.equal(env.getDriveCallCount(), 0);
+
+  // Prefetched bootstrap for Kolkata Hub Store Manager MUST exclude Delhi Store rows (LBAC)
+  const mgrBoot = mgrLogin.bootstrap as { openingStock: Array<{ locationName?: string; locationId?: string }> };
+  assert.ok(Array.isArray(mgrBoot.openingStock));
+  assert.equal(mgrBoot.openingStock.length, 1);
+  assert.equal(mgrBoot.openingStock[0].locationName, 'Kolkata Hub');
+
+  // BOOTSTRAP_CACHE_V1 populated, reused on read, and invalidated immediately after a write
+  assert.ok(env.cache.has('BOOTSTRAP_CACHE_V1'));
+  const beforeWrite = env.callPost({ action: 'bootstrap', token: adminToken }) as { ok: boolean; data: { categories: Array<{ categoryName: string }> } };
+  assert.equal(beforeWrite.ok, true);
+  assert.equal(beforeWrite.data.categories.length, 1);
+
+  assert.equal(env.callPost({ action: 'createCategory', token: adminToken, data: { categoryName: 'Uniforms' } }).ok, true);
+  assert.equal(env.cache.has('BOOTSTRAP_CACHE_V1'), false);
+
+  const afterWrite = env.callPost({ action: 'bootstrap', token: adminToken }) as { ok: boolean; data: { categories: Array<{ categoryName: string }> } };
+  assert.equal(afterWrite.ok, true);
+  assert.equal(afterWrite.data.categories.length, 2);
+
+  // Audit IDs increment sequentially via O(1) last-row read
+  const auditIds = env.sheets.get('Audit Trail')!.rows.slice(1).map((r) => String(r[0]));
+  assert.ok(auditIds.length >= 4);
+  assert.equal(auditIds[0], 'AUD-0001');
+  assert.equal(auditIds[1], 'AUD-0002');
+  assert.equal(auditIds[2], 'AUD-0003');
+  assert.equal(auditIds[auditIds.length - 1], `AUD-${String(auditIds.length).padStart(4, '0')}`);
+});
+

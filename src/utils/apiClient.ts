@@ -14,6 +14,7 @@ let inMemoryOperator: OperatorIdentity | null = null;
 // Session token is kept strictly in JS memory — never persisted in localStorage/sessionStorage.
 let inMemoryGasToken: string | null = null;
 let inMemoryGasExpiresAt: number | null = null;
+let inMemoryPrefetchedBootstrap: unknown = null;
 let unauthorizedHandler: (() => void) | null = null;
 
 export class ApiError extends Error {
@@ -63,10 +64,17 @@ export function setOperatorIdentity(identity: OperatorIdentity | null): void {
   inMemoryOperator = identity ? { ...identity } : null;
 }
 
+export function consumePrefetchedBootstrap<T>(): T | null {
+  const payload = inMemoryPrefetchedBootstrap as T | null;
+  inMemoryPrefetchedBootstrap = null;
+  return payload;
+}
+
 export function clearClientSessionState(): void {
   inMemoryOperator = null;
   inMemoryGasToken = null;
   inMemoryGasExpiresAt = null;
+  inMemoryPrefetchedBootstrap = null;
   if (typeof window !== 'undefined') {
     const legacyKeys = [
       'mb_stock_session_token',
@@ -95,6 +103,7 @@ export interface AuthSessionResponse {
   ok?: boolean;
   user: UserAccount;
   session?: { token?: string; expiresAt?: number; ttlSeconds?: number };
+  bootstrap?: unknown;
 }
 
 export const STOCK_AUTH_REQUIRED_MESSAGE =
@@ -288,15 +297,20 @@ export async function loginWithCredentials(payload: {
   email: string;
   rememberMe?: boolean;
 }): Promise<UserAccount> {
+  const includeBootstrap = shouldUseDirectGas();
   const res = await apiRequest<AuthSessionResponse>('/api/auth/login', {
     method: 'POST',
     body: JSON.stringify({
       email: String(payload.email || '').trim().toLowerCase(),
       rememberMe: Boolean(payload.rememberMe),
+      ...(includeBootstrap ? { includeBootstrap: true } : {}),
     }),
   });
   if (res.session?.token) {
     setGasSessionToken(res.session.token, res.session.expiresAt ?? null);
+  }
+  if (res.bootstrap) {
+    inMemoryPrefetchedBootstrap = res.bootstrap;
   }
   setOperatorIdentity({
     userId: res.user.userId,

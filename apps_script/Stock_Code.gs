@@ -420,11 +420,39 @@ function getOrCreateSpreadsheet_(dbFolder, name) {
   return ss;
 }
 
+function getDbBindingCacheKey_(id, dbFolderId) {
+  return 'DB_BINDING_OK_' + String(id || '').trim() + '_' + String(dbFolderId || '').trim();
+}
+
+function clearDbBindingCache_(id, dbFolderId) {
+  try {
+    if (id && dbFolderId) {
+      CacheService.getScriptCache().remove(getDbBindingCacheKey_(id, dbFolderId));
+    }
+  } catch (e) {
+    // Ignore cache cleanup errors
+  }
+}
+
 function getSpreadsheet_() {
   const id = getConfiguredSpreadsheetId_();
   const dbFolderId = getConfiguredDatabaseFolderId_();
   if (id && dbFolderId) {
-    return verifyDatabaseBinding_(id, dbFolderId).ss;
+    const cacheKey = getDbBindingCacheKey_(id, dbFolderId);
+    try {
+      if (CacheService.getScriptCache().get(cacheKey) === '1') {
+        return SpreadsheetApp.openById(id);
+      }
+    } catch (e) {
+      // Fall through to full verification
+    }
+    const verified = verifyDatabaseBinding_(id, dbFolderId).ss;
+    try {
+      CacheService.getScriptCache().put(cacheKey, '1', 900); // 15 min
+    } catch (e) {
+      // Ignore cache write errors
+    }
+    return verified;
   }
   if (id) {
     try {
@@ -929,10 +957,34 @@ function handleStockGet_(rawAction, params) {
   return { ok: false, error: 'Unsupported Stock GET action: ' + rawAction };
 }
 
+const READ_ONLY_POST_ACTIONS_ = {
+  me: true,
+  health: true,
+  stockhealth: true,
+  bootstrap: true,
+  getusers: true,
+  getinstructions: true,
+  getschema: true,
+  validatedatabase: true,
+  getstocksummary: true,
+  getvariantstock: true,
+  getvariants: true,
+  getlocations: true,
+  getlocationstock: true,
+  getinwardsstock: true,
+  getoutwardsstock: true,
+  getinterprojecttransfers: true,
+  getstockledger: true,
+  getreports: true,
+  getdocument: true,
+  getauditlogs: true,
+  logout: true,
+};
+
 function doPost(e) {
   resetRequestSheetCache_();
-  const lock = LockService.getScriptLock();
-  lock.waitLock(25000);
+  let lock = null;
+  let lockAcquired = false;
   try {
     const raw = (e && e.postData && e.postData.contents) || '{}';
     const payload = JSON.parse(raw);
@@ -946,6 +998,13 @@ function doPost(e) {
         app: 'stock',
         error: 'This standalone Apps Script backend serves Magic Bus Stock Management System only.',
       });
+    }
+
+    // Acquire global script lock ONLY for mutating actions so reads/bootstrap never stall.
+    if (!READ_ONLY_POST_ACTIONS_[actionLower]) {
+      lock = LockService.getScriptLock();
+      lock.waitLock(25000);
+      lockAcquired = true;
     }
 
     const ss = getSpreadsheet_();
@@ -1444,7 +1503,9 @@ function doPost(e) {
     return jsonResponse_({ ok: false, error: err && err.message ? String(err.message) : 'Unexpected POST error.' });
   } finally {
     resetRequestSheetCache_();
-    lock.releaseLock();
+    if (lockAcquired && lock) {
+      lock.releaseLock();
+    }
   }
 }
 
@@ -1845,14 +1906,19 @@ function handleLogin_(ss, payload) {
   const assignedLoc = check.assignedLoc;
 
   const now = new Date().toISOString();
-  const legacySh = ss.getSheetByName(STOCK_CONFIG.SHEETS.USERS);
+  const legacySh = getCachedSheet_(ss, STOCK_CONFIG.SHEETS.USERS);
   if (legacySh && legacySh.getLastRow() > 1) {
-    const legacyRows = getSheetObjects_(ss, STOCK_CONFIG.SHEETS.USERS, SHEET_HEADERS['User Access']);
-    for (let i = 0; i < legacyRows.length; i++) {
-      if (String(legacyRows[i].userId) === String(matched.userId)) {
-        patchRowByHeaders_(legacySh, legacyRows[i]._rowNumber, SHEET_HEADERS['User Access'], {
-          'Last Login Time': now,
+    const legacyLastRow = legacySh.getLastRow();
+    const idCol = legacySh.getRange(2, 1, legacyLastRow - 1, 1).getValues();
+    for (let i = 0; i < idCol.length; i++) {
+      if (String(idCol[i][0]) === String(matched.userId)) {
+        const headersRow = legacySh.getRange(1, 1, 1, legacySh.getLastColumn()).getValues()[0];
+        const loginColIdx = headersRow.findIndex(function (h) {
+          return normalizeHeader_(h) === 'last login time';
         });
+        if (loginColIdx >= 0) {
+          legacySh.getRange(i + 2, loginColIdx + 1).setValue(now);
+        }
         break;
       }
     }
@@ -1887,7 +1953,7 @@ function handleLogin_(ss, payload) {
   );
 
   appendAudit_(ss, signedInUser, 'USER_LOGIN', 'UserAccount', matched.userId, 'Signed in via User Permissions sheet (' + safeRole + ' / ' + safePerm + ' / ' + assignedLoc + ')');
-  return {
+  const response = {
     ok: true,
     session: {
       token: token,
@@ -1896,6 +1962,10 @@ function handleLogin_(ss, payload) {
     },
     user: signedInUser,
   };
+  if (payload && payload.includeBootstrap === true) {
+    response.bootstrap = scopeDatabasePayloadForUser_(buildFullDatabasePayload_(ss), signedInUser);
+  }
+  return response;
 }
 
 function handleLogout_(token) {
@@ -2096,12 +2166,46 @@ function getSheetHeaderMap_(sh, fallbackHeaders) {
   return { headers: headers, map: map };
 }
 
+const BOOTSTRAP_CACHE_KEY_ = 'BOOTSTRAP_CACHE_V1';
+const BOOTSTRAP_CACHE_TTL_SECONDS_ = 60;
 const REQUEST_SHEET_CACHE_ = {};
+let REQUEST_SHEET_MAP_ = null;
+let REQUEST_SHEET_MAP_SS_ = null;
 
 function resetRequestSheetCache_() {
   Object.keys(REQUEST_SHEET_CACHE_).forEach(function (k) {
     delete REQUEST_SHEET_CACHE_[k];
   });
+  REQUEST_SHEET_MAP_ = null;
+  REQUEST_SHEET_MAP_SS_ = null;
+}
+
+function getCachedSheet_(ss, sheetName) {
+  if (!ss) return null;
+  if (REQUEST_SHEET_MAP_ && REQUEST_SHEET_MAP_SS_ === ss) {
+    return Object.prototype.hasOwnProperty.call(REQUEST_SHEET_MAP_, sheetName)
+      ? REQUEST_SHEET_MAP_[sheetName]
+      : null;
+  }
+  if (typeof ss.getSheets === 'function') {
+    const map = {};
+    const all = ss.getSheets();
+    for (let i = 0; i < all.length; i++) {
+      map[all[i].getName()] = all[i];
+    }
+    REQUEST_SHEET_MAP_ = map;
+    REQUEST_SHEET_MAP_SS_ = ss;
+    return Object.prototype.hasOwnProperty.call(map, sheetName) ? map[sheetName] : null;
+  }
+  return ss.getSheetByName(sheetName);
+}
+
+function clearBootstrapCache_() {
+  try {
+    CacheService.getScriptCache().remove(BOOTSTRAP_CACHE_KEY_);
+  } catch (e) {
+    // Ignore cache cleanup errors
+  }
 }
 
 function invalidateSheetCache_(sheetName) {
@@ -2110,6 +2214,8 @@ function invalidateSheetCache_(sheetName) {
   } else {
     resetRequestSheetCache_();
   }
+  // Any sheet mutation invalidates the short-lived shared bootstrap snapshot.
+  clearBootstrapCache_();
 }
 
 function paginateRows_(rows, paramsOrPayload) {
@@ -2169,12 +2275,16 @@ function getSheetObjects_(ss, sheetName, fallbackHeaders) {
   if (Object.prototype.hasOwnProperty.call(REQUEST_SHEET_CACHE_, sheetName)) {
     return REQUEST_SHEET_CACHE_[sheetName];
   }
-  const sh = ss.getSheetByName(sheetName);
-  if (!sh || sh.getLastRow() <= 1) {
+  const sh = getCachedSheet_(ss, sheetName);
+  if (!sh) {
     REQUEST_SHEET_CACHE_[sheetName] = [];
     return [];
   }
   const data = sh.getDataRange().getValues();
+  if (!data || data.length <= 1) {
+    REQUEST_SHEET_CACHE_[sheetName] = [];
+    return [];
+  }
   const headers = (data[0] && data[0].length ? data[0] : (fallbackHeaders || [])).map(function (h, i) {
     return String(h || '').trim() || (fallbackHeaders && fallbackHeaders[i]) || '';
   });
@@ -2264,6 +2374,17 @@ function patchRowByHeaders_(sh, rowNumber1Based, fallbackHeaders, patchByHeader)
 }
 
 function buildFullDatabasePayload_(ss) {
+  try {
+    const cachedRaw = CacheService.getScriptCache().get(BOOTSTRAP_CACHE_KEY_);
+    if (cachedRaw) {
+      const parsed = JSON.parse(cachedRaw);
+      if (parsed && Array.isArray(parsed.items) && Array.isArray(parsed.users)) {
+        return parsed;
+      }
+    }
+  } catch (e) {
+    // Fall through to live sheet read
+  }
   const items = readItems_(ss);
   const variants = readVariants_(ss);
   const projects = readProjects_(ss);
@@ -2341,13 +2462,23 @@ function buildFullDatabasePayload_(ss) {
     instructions: instructions,
   };
   partialDb.stockSummary = computeStockSummaryRows_(partialDb, {});
+  try {
+    const serialized = JSON.stringify(partialDb);
+    // Keep safely below CacheService 100 KB per-key limit
+    if (serialized.length < 90000) {
+      CacheService.getScriptCache().put(BOOTSTRAP_CACHE_KEY_, serialized, BOOTSTRAP_CACHE_TTL_SECONDS_);
+    }
+  } catch (e) {
+    // Ignore cache write errors for large datasets
+  }
   return partialDb;
 }
 
 function getRows_(ss, sheetName) {
-  const sh = ss.getSheetByName(sheetName);
-  if (!sh || sh.getLastRow() <= 1) return [];
-  return sh.getDataRange().getValues().slice(1);
+  const sh = getCachedSheet_(ss, sheetName);
+  if (!sh) return [];
+  const vals = sh.getDataRange().getValues();
+  return vals && vals.length > 1 ? vals.slice(1) : [];
 }
 
 function readInstructions_(ss) {
@@ -6461,7 +6592,11 @@ function updateSettings_(ss, data, actor) {
     : getConfiguredSpreadsheetId_();
 
   if (data.databaseFolderId || data.spreadsheetId) {
+    const prevSpreadsheetId = getConfiguredSpreadsheetId_();
+    const prevDbFolderId = getConfiguredDatabaseFolderId_();
     verifyDatabaseBinding_(nextSpreadsheetId, nextDbFolder);
+    clearDbBindingCache_(prevSpreadsheetId, prevDbFolderId);
+    clearBootstrapCache_();
     if (data.databaseFolderId && String(data.databaseFolderId).trim()) {
       props.setProperty('DATABASE_FOLDER_ID_OVERRIDE', nextDbFolder);
     }
@@ -6606,12 +6741,25 @@ function generateNextRequisitionNo_(existingRequisitionNos, padLen) {
 }
 
 function appendAudit_(ss, user, action, entityType, entityId, details) {
-  let sh = ss.getSheetByName(STOCK_CONFIG.SHEETS.AUDIT_LOG);
+  let sh = getCachedSheet_(ss, STOCK_CONFIG.SHEETS.AUDIT_LOG);
   if (!sh) {
     sh = ss.insertSheet(STOCK_CONFIG.SHEETS.AUDIT_LOG);
+    if (REQUEST_SHEET_MAP_ && REQUEST_SHEET_MAP_SS_ === ss) {
+      REQUEST_SHEET_MAP_[STOCK_CONFIG.SHEETS.AUDIT_LOG] = sh;
+    }
   }
-  const existing = getRows_(ss, STOCK_CONFIG.SHEETS.AUDIT_LOG).map(function (r) { return r[0]; });
-  const logId = nextMasterId_('AUD', existing, 4);
+  const lastRow = sh.getLastRow();
+  let logId = 'AUD-0001';
+  if (lastRow > 1) {
+    const lastCell = String(sh.getRange(lastRow, 1).getValue() || '').trim();
+    const m = lastCell.match(/^AUD-(\d+)$/);
+    if (m) {
+      logId = 'AUD-' + String(parseInt(m[1], 10) + 1).padStart(4, '0');
+    } else {
+      const existing = getRows_(ss, STOCK_CONFIG.SHEETS.AUDIT_LOG).map(function (r) { return r[0]; });
+      logId = nextMasterId_('AUD', existing, 4);
+    }
+  }
   appendRowByHeaders_(sh, SHEET_HEADERS['Audit Trail'], {
     'Log ID': logId,
     'Timestamp': new Date().toISOString(),
