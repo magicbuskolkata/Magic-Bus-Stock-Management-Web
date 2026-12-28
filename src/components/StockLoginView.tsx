@@ -14,6 +14,7 @@ interface GoogleAccountsIdApi {
   initialize: (config: {
     client_id: string;
     callback: (response: { credential?: string }) => void;
+    hosted_domain?: string;
     auto_select?: boolean;
   }) => void;
   renderButton: (
@@ -69,6 +70,7 @@ export function StockLoginView({
 
       gsi.initialize({
         client_id: oauthClientId,
+        hosted_domain: 'magicbusindia.org',
         auto_select: false,
         callback: async (response) => {
           const idToken = String(response?.credential || '').trim();
@@ -143,7 +145,7 @@ export function StockLoginView({
     setErrorMsg(null);
     const cleanEmail = email.trim().toLowerCase();
     if (!isAllowedStockEmail(cleanEmail)) {
-      setErrorMsg('Please enter a valid email address.');
+      setErrorMsg('Please use your official @magicbusindia.org email ID.');
       return;
     }
 
@@ -226,7 +228,7 @@ export function StockLoginView({
                 </h2>
               </div>
               <p className="mt-2 text-xs text-[#5A6F87]">
-                Sign in with your registered email account with an active User Access record.
+                Sign in with your official @magicbusindia.org email account.
               </p>
             </div>
 
@@ -277,7 +279,7 @@ export function StockLoginView({
                   htmlFor="staff-email"
                   className="mb-1.5 block text-xs font-semibold text-[#0F2942]"
                 >
-                  Email ID *
+                  Official Email ID *
                 </label>
                 <div className="relative">
                   <Mail className="pointer-events-none absolute left-3.5 top-3.5 h-4 w-4 text-[#5A6F87]" />
@@ -288,7 +290,7 @@ export function StockLoginView({
                     autoComplete="username"
                     value={email}
                     onChange={(e) => setEmail(e.target.value)}
-                    placeholder="name@example.com"
+                    placeholder="name@magicbusindia.org"
                     className="h-11 w-full rounded-lg border border-[#D8E2EE] bg-[#F8FAFD] pl-10 pr-3.5 text-sm text-[#0F2942] placeholder:text-[#5A6F87]/75 focus:border-[#0B2E59] focus:bg-white focus:outline-none focus:ring-2 focus:ring-[#F5B800]/35"
                   />
                 </div>
@@ -320,7 +322,7 @@ export function StockLoginView({
                 Magic Bus India Foundation
               </p>
               <p className="text-[11px] text-[#5A6F87]">
-                Authorised users with an active User Access record only
+                Authorised @magicbusindia.org staff accounts only
               </p>
             </div>
           </div>

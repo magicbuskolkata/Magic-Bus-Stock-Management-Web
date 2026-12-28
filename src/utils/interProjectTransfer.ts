@@ -12,6 +12,7 @@ import {
   isSafeDocumentLink,
   sanitizeSpreadsheetText,
 } from './outwardSheetSync';
+import { normalizeUserRole } from './userPermissions';
 
 export const INTER_PROJECT_TRANSFERS_SHEET_NAME = 'Inter-Project Transfers' as const;
 
@@ -136,11 +137,15 @@ export function canRolePerformTransferAction(
   role: UserRole,
   action: TransferWorkflowAction,
 ): boolean {
-  if (role === 'Viewer') return false;
+  const raw = String(role || '').trim().toLowerCase();
+  if (raw === 'viewer' || !raw) return false;
   if (action === 'approve' || action === 'reject') {
-    return role === 'Administrator' || role === 'Approver';
+    if (raw === 'stock manager' || raw === 'store officer') return false;
+    const canonical = normalizeUserRole(role);
+    return canonical === 'Admin' || canonical === 'Store Manager';
   }
-  return role === 'Administrator' || role === 'Stock Manager' || role === 'Approver';
+  const canonical = normalizeUserRole(role);
+  return canonical === 'Admin' || canonical === 'Store Manager' || canonical === 'Store Officer';
 }
 
 export function normalizeTransferSyncStatus(

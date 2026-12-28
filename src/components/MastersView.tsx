@@ -43,6 +43,7 @@ import {
   EMPLOYEE_MASTER_SHEET_NAME,
   countEmployeeOutwardReferences,
 } from '../utils/employeeMaster';
+import { isAdminRole, normalizeUserRole } from '../utils/userPermissions';
 import { ItemVisualPreview, StockLevelTag } from './ItemVisualPreview';
 import { QuickAddEmployeeModal, type EmployeeSyncMeta } from './QuickAddEmployeeModal';
 import { SearchableSelect } from './SearchableSelect';
@@ -84,8 +85,9 @@ export function MastersView({
   const [detailItem, setDetailItem] = useState<ItemMaster | null>(null);
   const [saving, setSaving] = useState(false);
 
-  const canEdit = userRole === 'Administrator' || userRole === 'Stock Manager';
-  const isAdmin = userRole === 'Administrator';
+  const canonicalRole = normalizeUserRole(userRole);
+  const canEdit = canonicalRole === 'Admin' || canonicalRole === 'Store Manager';
+  const isAdmin = isAdminRole(userRole);
 
   // Item Modal state
   const [showItemModal, setShowItemModal] = useState(false);

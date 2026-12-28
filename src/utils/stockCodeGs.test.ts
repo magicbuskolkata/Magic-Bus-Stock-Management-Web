@@ -24,6 +24,14 @@ interface MockSheet {
   getLastColumn(): number;
   appendRow(row: unknown[]): void;
   setFrozenRows(_n: number): void;
+  protect(): {
+    setDescription(d: string): unknown;
+    setWarningOnly(w: boolean): unknown;
+    getEditors(): unknown[];
+    removeEditors(e: unknown[]): void;
+    canDomainEdit(): boolean;
+    setDomainEdit(b: boolean): void;
+  };
   getDataRange(): { getValues(): unknown[][] };
   getRange(r: number, c: number, numRows?: number, numCols?: number): {
     getValues(): unknown[][];
@@ -171,6 +179,14 @@ function createStockGasVm(options?: {
         sh.rows.push([...row]);
       },
       setFrozenRows: () => {},
+      protect: () => ({
+        setDescription: function () { return this; },
+        setWarningOnly: function () { return this; },
+        getEditors: () => [],
+        removeEditors: () => {},
+        canDomainEdit: () => false,
+        setDomainEdit: () => {},
+      }),
       getDataRange: () => ({
         getValues: () => (sh.rows.length ? sh.rows.map((r) => [...r]) : [[]]),
       }),
@@ -250,6 +266,9 @@ function createStockGasVm(options?: {
         getProperty: (k: string) => (props.has(k) ? props.get(k)! : null),
         setProperty: (k: string, v: string) => {
           props.set(k, v);
+        },
+        deleteProperty: (k: string) => {
+          props.delete(k);
         },
       }),
     },
@@ -348,16 +367,24 @@ function createStockGasVm(options?: {
     sheets.set(name, makeSheet(name, [cols]));
   }
 
-  // Seed default users
+  // Seed default users in User Permissions (canonical 12-column sheet) and legacy User Access
   const userSheet = sheets.get('User Access');
   if (userSheet) {
     const defaultUsers = options?.seedUsers || [
-      ['USR-001', 'Admin User', 'admin@magicbusindia.org', 'Administrator', 'Operations', 'Active', ''],
-      ['USR-002', 'Stock Manager', 'manager@magicbusindia.org', 'Stock Manager', 'Inventory', 'Active', ''],
+      ['USR-001', 'Admin User', 'admin@magicbusindia.org', 'Admin', 'Operations', 'Active', ''],
+      ['USR-002', 'Store Manager', 'manager@magicbusindia.org', 'Store Manager', 'Inventory', 'Active', ''],
       ['USR-003', 'Field Viewer', 'viewer@magicbusindia.org', 'Viewer', 'Program', 'Active', ''],
-      ['USR-004', 'Disabled User', 'inactive@magicbusindia.org', 'Stock Manager', 'Ops', 'Inactive', ''],
+      ['USR-004', 'Disabled User', 'inactive@magicbusindia.org', 'Store Officer', 'Ops', 'Inactive', ''],
     ];
     for (const u of defaultUsers) userSheet.appendRow(u);
+  }
+  const permSheet = sheets.get('User Permissions');
+  if (permSheet && !options?.seedUsers) {
+    const now = '2026-04-01 09:00:00 IST';
+    permSheet.appendRow(['USR-001', 'Admin User', 'admin@magicbusindia.org', 'All Locations', 'Admin', 'Full Access', 'Active', now, 'system@magicbusindia.org', now, 'system@magicbusindia.org', 'Primary Admin']);
+    permSheet.appendRow(['USR-002', 'Store Manager', 'manager@magicbusindia.org', 'Kolkata Hub', 'Store Manager', 'Full Access', 'Active', now, 'admin@magicbusindia.org', now, 'admin@magicbusindia.org', 'Kolkata store manager']);
+    permSheet.appendRow(['USR-003', 'Field Viewer', 'viewer@magicbusindia.org', 'Kolkata Hub', 'Viewer', 'Read Only', 'Active', now, 'admin@magicbusindia.org', now, 'admin@magicbusindia.org', 'Read-only viewer']);
+    permSheet.appendRow(['USR-004', 'Disabled User', 'inactive@magicbusindia.org', 'Kolkata Hub', 'Store Officer', 'Full Access', 'Inactive', now, 'admin@magicbusindia.org', now, 'admin@magicbusindia.org', 'Deactivated']);
   }
 
   function callGet(parameter: Record<string, string>) {
@@ -385,7 +412,7 @@ test('Stock_Code.gs is completely standalone with single doGet/doPost and zero B
   assert.ok(!/BUDGET_CONFIG|budgetGetFolderId_|budgetHandleGetManifest_|1rlwOv7_PAy00S345j_5Ma-ASjY3NEslJ/i.test(code));
 });
 
-test('Stock_Code.gs rejects unauthenticated access, Budget scope, invalid emails, unregistered emails, and inactive users while allowing registered external emails', () => {
+test('Stock_Code.gs rejects unauthenticated access, Budget scope, non-@magicbusindia.org emails, unregistered official emails, and inactive users', () => {
   const env = createStockGasVm();
 
   // Unauthenticated GET & POST blocked
@@ -400,46 +427,49 @@ test('Stock_Code.gs rejects unauthenticated access, Budget scope, invalid emails
   assert.equal(env.callGet({ app: 'budget', action: 'manifest' }).ok, false);
   assert.equal(env.callPost({ app: 'budget', action: 'health' }).ok, false);
 
-  // Malformed email rejected
+  // Invalid / non-official email domains rejected with EXACT required message
   const invalidEmail = env.callPost({ action: 'login', email: 'not-an-email' });
   assert.equal(invalidEmail.ok, false);
-  assert.equal(invalidEmail.code, 'INVALID_EMAIL');
+  assert.equal(invalidEmail.code, 'DOMAIN_NOT_ALLOWED');
+  assert.equal(invalidEmail.error, 'Please use your official @magicbusindia.org email ID.');
 
-  // Unregistered external email MUST be denied and NEVER auto-created
-  const userRowsBefore = env.sheets.get('User Access')!.getLastRow();
-  const unregisteredExternal = env.callPost({ action: 'login', email: 'outsider@gmail.com' });
-  assert.equal(unregisteredExternal.ok, false);
-  assert.equal(unregisteredExternal.code, 'USER_NOT_REGISTERED');
-  assert.equal(env.sheets.get('User Access')!.getLastRow(), userRowsBefore);
+  const gmailAttempt = env.callPost({ action: 'login', email: 'user@gmail.com' });
+  assert.equal(gmailAttempt.ok, false);
+  assert.equal(gmailAttempt.code, 'DOMAIN_NOT_ALLOWED');
+  assert.equal(gmailAttempt.error, 'Please use your official @magicbusindia.org email ID.');
 
-  // Unregistered @magicbusindia.org email MUST also be denied and NEVER auto-created
+  const yahooAttempt = env.callPost({ action: 'login', email: 'user@yahoo.com' });
+  assert.equal(yahooAttempt.ok, false);
+  assert.equal(yahooAttempt.code, 'DOMAIN_NOT_ALLOWED');
+
+  // Unregistered @magicbusindia.org email MUST be denied and NEVER auto-created
+  const permRowsBefore = env.sheets.get('User Permissions')!.getLastRow();
   const unregistered = env.callPost({ action: 'login', email: 'stranger@magicbusindia.org' });
   assert.equal(unregistered.ok, false);
   assert.equal(unregistered.code, 'USER_NOT_REGISTERED');
-  assert.equal(env.sheets.get('User Access')!.getLastRow(), userRowsBefore);
+  assert.equal(
+    unregistered.error,
+    'Your email ID is not authorized to access the Magic Bus Stock Management System. Please contact the Administrator.',
+  );
+  assert.equal(env.sheets.get('User Permissions')!.getLastRow(), permRowsBefore);
 
-  // Inactive account rejected
+  // Inactive account rejected with EXACT required message
   const inactive = env.callPost({ action: 'login', email: 'inactive@magicbusindia.org' });
   assert.equal(inactive.ok, false);
   assert.equal(inactive.code, 'ACCOUNT_INACTIVE');
+  assert.equal(
+    inactive.error,
+    'Your account is currently inactive. Please contact the Administrator.',
+  );
 
-  // Registered Active external email (e.g. @gmail.com) CAN sign in
-  env.sheets.get('User Access')!.appendRow([
-    'USR-005',
-    'External Staff',
-    'magicbusindiafoundationkolkata@gmail.com',
-    'Stock Manager',
-    'Operations',
-    'Active',
-    '',
-  ]);
-  const externalLogin = env.callPost({ action: 'login', email: 'magicbusindiafoundationkolkata@gmail.com' });
-  assert.equal(externalLogin.ok, true);
-  assert.equal((externalLogin.user as { email: string }).email, 'magicbusindiafoundationkolkata@gmail.com');
+  // Registered Active @magicbusindia.org email with uppercase domain normalizes & succeeds
+  const upperOk = env.callPost({ action: 'login', email: '  ADMIN@MAGICBUSINDIA.ORG ' });
+  assert.equal(upperOk.ok, true);
+  assert.equal((upperOk.user as { email: string }).email, 'admin@magicbusindia.org');
 
   // Audit Trail recorded denied logins
   const auditRows = env.sheets.get('Audit Trail')!.rows.map((r) => String(r[4]));
-  assert.ok(auditRows.includes('LOGIN_DENIED_INVALID_EMAIL'));
+  assert.ok(auditRows.includes('LOGIN_DENIED_DOMAIN'));
   assert.ok(auditRows.includes('LOGIN_DENIED_UNREGISTERED'));
   assert.ok(auditRows.includes('LOGIN_DENIED_INACTIVE'));
 });
@@ -468,7 +498,7 @@ test('Stock_Code.gs enforces expiring session tokens, live user revocation, logo
     data: { userName: 'Evil', email: 'evil@magicbusindia.org', role: 'Administrator' },
   });
   assert.equal(spoofAttempt.ok, false);
-  assert.match(String(spoofAttempt.error), /Role "Viewer"/);
+  assert.match(String(spoofAttempt.error), /Access denied|Role "Viewer"/i);
 
   // Viewer blocked from write, audit, schema, validation, and number generation
   assert.equal(env.callPost({ action: 'createCategory', token: viewerToken, data: { categoryName: 'X' } }).ok, false);
@@ -503,12 +533,129 @@ test('Stock_Code.gs enforces expiring session tokens, live user revocation, logo
   assert.equal(logoutRes.ok, true);
   assert.equal(env.callPost({ action: 'me', token: viewerToken }).ok, false);
 
-  // Live user deactivation invalidates active token immediately
-  const mgrRowIdx = env.sheets.get('User Access')!.rows.findIndex((r) => r[2] === 'manager@magicbusindia.org');
-  env.sheets.get('User Access')!.rows[mgrRowIdx][5] = 'Inactive';
+  // Live user deactivation in User Permissions invalidates active token immediately
+  const mgrRowIdx = env.sheets.get('User Permissions')!.rows.findIndex((r) => r[2] === 'manager@magicbusindia.org');
+  env.sheets.get('User Permissions')!.rows[mgrRowIdx][6] = 'Inactive';
   const revokedRes = env.callPost({ action: 'me', token: mgrToken });
   assert.equal(revokedRes.ok, false);
-  assert.match(String(revokedRes.error), /Inactive/i);
+  assert.match(String(revokedRes.error), /inactive/i);
+});
+
+test('Stock_Code.gs User Permissions covers duplicate prevention, LBAC, RBAC, soft-delete, and immediate session revocation', () => {
+  const env = createStockGasVm();
+  const adminToken = (env.callPost({ action: 'login', email: 'admin@magicbusindia.org' }).session as { token: string }).token;
+
+  // Create two locations
+  const kolLoc = env.callPost({ action: 'createLocation', token: adminToken, data: { locationName: 'Kolkata Hub', locationCode: 'KOL' } });
+  const delLoc = env.callPost({ action: 'createLocation', token: adminToken, data: { locationName: 'Delhi Store', locationCode: 'DEL' } });
+  assert.equal(kolLoc.ok, true);
+  assert.equal(delLoc.ok, true);
+
+  // Admin rejects external email on createUser
+  const badEmailCreate = env.callPost({
+    action: 'createUser',
+    token: adminToken,
+    data: { userName: 'External', email: 'ext@gmail.com', location: 'Kolkata Hub', role: 'Store Officer', permission: 'Full Access' },
+  });
+  assert.equal(badEmailCreate.ok, false);
+  assert.equal(badEmailCreate.error, 'Please use your official @magicbusindia.org email ID.');
+
+  // Admin creates Store Officer for Kolkata Hub
+  const createdOfficer = env.callPost({
+    action: 'createUser',
+    token: adminToken,
+    data: {
+      userName: 'Riya Das',
+      email: 'Riya.Das@MAGICBUSINDIA.ORG',
+      location: 'Kolkata Hub',
+      role: 'Store Officer',
+      permission: 'Full Access',
+      remarks: 'Assigned Kolkata store',
+    },
+  });
+  assert.equal(createdOfficer.ok, true);
+  const officerUser = createdOfficer.data as { userId: string; email: string; location: string; role: string };
+  assert.equal(officerUser.email, 'riya.das@magicbusindia.org');
+  assert.equal(officerUser.location, 'Kolkata Hub');
+  assert.equal(officerUser.role, 'Store Officer');
+
+  // Duplicate email rejected
+  const dupCreate = env.callPost({
+    action: 'createUser',
+    token: adminToken,
+    data: { userName: 'Duplicate', email: 'riya.das@magicbusindia.org', location: 'Delhi Store', role: 'Store Officer', permission: 'Full Access' },
+  });
+  assert.equal(dupCreate.ok, false);
+
+  // Store Officer logs in
+  const officerToken = (env.callPost({ action: 'login', email: 'riya.das@magicbusindia.org' }).session as { token: string }).token;
+
+  // Store Officer CANNOT access User Management
+  assert.equal(env.callGet({ action: 'getUsers', token: officerToken }).ok, false);
+  assert.equal(
+    env.callPost({
+      action: 'createUser',
+      token: officerToken,
+      data: { userName: 'Bypass', email: 'bypass@magicbusindia.org', location: 'Kolkata Hub', role: 'Admin', permission: 'Full Access' },
+    }).ok,
+    false,
+  );
+
+  // LBAC: Store Officer assigned to Kolkata Hub CANNOT query or write Delhi Store stock
+  const deniedRead = env.callGet({ action: 'getStockSummary', token: officerToken, locationId: 'Delhi Store' });
+  assert.equal(deniedRead.ok, false);
+  const allowedRead = env.callGet({ action: 'getStockSummary', token: officerToken, locationId: 'Kolkata Hub' });
+  assert.equal(allowedRead.ok, true);
+
+  // Create item & project as admin, then test Opening Stock write restriction for Kolkata officer
+  const proj = env.callPost({ action: 'createProject', token: adminToken, data: { projectId: 'PRJ-LBAC', projectName: 'LBAC Test' } });
+  const cat = env.callPost({ action: 'createCategory', token: adminToken, data: { categoryName: 'Books' } });
+  const item = env.callPost({
+    action: 'createItem',
+    token: adminToken,
+    data: { itemCode: 'BK-1', itemName: 'Workbook', categoryId: (cat.data as { categoryId: string }).categoryId, categoryName: 'Books', unit: 'Nos' },
+  });
+  assert.equal(proj.ok, true);
+  assert.equal(item.ok, true);
+
+  const deniedWrite = env.callPost({
+    action: 'addOpeningStock',
+    token: officerToken,
+    data: {
+      openingDate: '2026-04-01',
+      projectId: 'PRJ-LBAC',
+      locationId: (delLoc.data as { locationId: string }).locationId,
+      lines: [{ itemId: (item.data as { itemId: string }).itemId, itemQuantity: 5 }],
+    },
+  });
+  assert.equal(deniedWrite.ok, false);
+
+  // Admin edits user's role/location -> existing session revoked immediately
+  const editRes = env.callPost({
+    action: 'updateUser',
+    token: adminToken,
+    userId: officerUser.userId,
+    data: { location: 'Delhi Store', role: 'Store Manager', permission: 'Full Access' },
+  });
+  assert.equal(editRes.ok, true);
+  const afterEditCheck = env.callGet({ action: 'me', token: officerToken });
+  assert.equal(afterEditCheck.ok, false);
+  assert.match(String(afterEditCheck.error), /revoked|sign in/i);
+
+  // Officer logs back in, then Admin soft-deletes -> token revoked immediately, row preserved as Inactive
+  const officerToken2 = (env.callPost({ action: 'login', email: 'riya.das@magicbusindia.org' }).session as { token: string }).token;
+  const deleteRes = env.callPost({ action: 'deleteUser', token: adminToken, userId: officerUser.userId });
+  assert.equal(deleteRes.ok, true);
+  const afterDeleteCheck = env.callGet({ action: 'me', token: officerToken2 });
+  assert.equal(afterDeleteCheck.ok, false);
+
+  const usersList = env.callGet({ action: 'getUsers', token: adminToken });
+  assert.equal(usersList.ok, true);
+  const deletedRow = (usersList.users as Array<{ userId: string; activeStatus: string }>).find(
+    (u) => u.userId === officerUser.userId,
+  );
+  assert.ok(deletedRow);
+  assert.equal(deletedRow!.activeStatus, 'Inactive');
 });
 
 test('Stock_Code.gs supports optional Google ID token verification and fails closed', () => {
@@ -711,7 +858,7 @@ test('gasBridge direct GitHub Pages transport executes GET/POST/login/logout/CRU
     undefined,
     { fetchImpl: mockFetch },
   );
-  assert.equal(loginRes.user.role, 'Administrator');
+  assert.equal(loginRes.user.role, 'Admin');
   assert.equal(seenRequests[0].contentType, 'text/plain;charset=utf-8');
 
   const token = loginRes.session.token;
@@ -719,7 +866,7 @@ test('gasBridge direct GitHub Pages transport executes GET/POST/login/logout/CRU
   // Health check via direct POST (keeps token out of query string)
   const health = await testGasWebAppHealth(fakeUrl, token, { fetchImpl: mockFetch });
   assert.equal(health.ok, true);
-  assert.equal(health.matchedSheetCount, 18);
+  assert.equal(health.matchedSheetCount, 19);
 
   // Read via GET
   const me = await callGasWebApp<{ user: { email: string } }>(

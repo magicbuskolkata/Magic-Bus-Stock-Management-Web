@@ -28,6 +28,7 @@ import {
   X,
 } from 'lucide-react';
 import type { OperatorIdentity, StockDatabase } from '../types/inventory';
+import { canUserAccessModule, canUserManageUsers } from '../utils/userPermissions';
 import {
   ApiError,
   getGasSessionToken,
@@ -119,7 +120,7 @@ export const STOCK_NAV_ITEMS: Array<{
   { key: 'stock-register', label: 'Stock Register', group: 'Registers & Audit', icon: BookOpenCheck },
   { key: 'documents', label: 'Document Register', group: 'Registers & Audit', icon: FileArchive },
   { key: 'reports', label: 'Reports', group: 'Registers & Audit', icon: BarChart3 },
-  { key: 'users', label: 'User Management', group: 'Administration', icon: Users },
+  { key: 'users', label: 'User Access Management', group: 'Administration', icon: Users },
   { key: 'settings', label: 'Settings', group: 'Administration', icon: Settings },
 ];
 
@@ -604,7 +605,9 @@ export function StockManagementWorkspace({
     { key: 'location-master', label: 'Location Master', icon: MapPin },
     { key: 'employee-master', label: 'Employee Master', icon: FolderKanban },
     { key: 'documents', label: 'Documents', icon: FileArchive },
-    { key: 'users', label: 'User Access', icon: Users },
+    ...(canUserManageUsers(sessionUser) || canUserAccessModule(sessionUser, 'audit', 'read')
+      ? [{ key: 'users' as StockNavKey, label: 'User Access Management', icon: Users }]
+      : []),
   ];
 
   const isSecondaryActive = secondaryNavItems.some(
@@ -1178,6 +1181,7 @@ export function StockManagementWorkspace({
               <UsersManagementView
                 db={db}
                 userRole={operatorRole}
+                currentUser={sessionUser}
                 currentUserId={sessionUser.userId}
                 onRefresh={loadBootstrap}
                 onNotify={notify}
@@ -1187,6 +1191,7 @@ export function StockManagementWorkspace({
               <SettingsView
                 db={db}
                 userRole={operatorRole}
+                currentUser={sessionUser}
                 onRefresh={loadBootstrap}
                 onNotify={notify}
               />

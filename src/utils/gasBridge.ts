@@ -517,12 +517,19 @@ export function mapRestCallToGasAction(
   }
 
   // Users, Settings, Backups
+  if (cleanPath === '/api/users' && upper === 'GET') {
+    return { action: 'getUsers', payload: {} };
+  }
   if (cleanPath === '/api/users' && upper === 'POST') {
     return { action: 'createUser', payload: { data: body || {} } };
   }
   if (cleanPath.startsWith('/api/users/') && upper === 'PUT') {
     const userId = decodeURIComponent(cleanPath.slice('/api/users/'.length));
     return { action: 'updateUser', payload: { userId, data: body || {} } };
+  }
+  if (cleanPath.startsWith('/api/users/') && upper === 'DELETE') {
+    const userId = decodeURIComponent(cleanPath.slice('/api/users/'.length));
+    return { action: 'deleteUser', payload: { userId, hardDelete: body?.hardDelete === true } };
   }
   if (cleanPath === '/api/settings' && upper === 'PUT') {
     return { action: 'updateSettings', payload: { data: body || {} } };
@@ -567,8 +574,11 @@ export function isGasAuthErrorMessage(msg: string): boolean {
   return (
     lower.includes('authentication required') ||
     lower.includes('session expired') ||
+    lower.includes('session has been revoked') ||
     lower.includes('invalid session token') ||
     lower.includes('user access record no longer exists') ||
+    lower.includes('not authorized to access') ||
+    lower.includes('currently inactive') ||
     lower.includes('account is inactive')
   );
 }
@@ -676,6 +686,9 @@ export function normalizeGasActionResponse<T>(
   }
   if (action === 'getAuditLogs') {
     return { auditLogs: Array.isArray(json.auditLogs) ? json.auditLogs : [] } as T;
+  }
+  if (action === 'getUsers') {
+    return { ok: true, users: Array.isArray(json.users) ? json.users : [] } as T;
   }
   if (action === 'getStockSummary' || action === 'refreshStockSummary') {
     return { stockSummary: json.stockSummary, sheetRows: json.sheetRows } as T;

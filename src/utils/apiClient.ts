@@ -6,6 +6,7 @@ import {
   mapRestCallToGasAction,
 } from './gasBridge';
 import { getGoogleAccessToken } from './googleWorkspaceSync';
+import { isOfficialMagicBusEmail } from './userPermissions';
 import type { OperatorIdentity, UserAccount, UserRole } from '../types/inventory';
 
 let activeStorageMode: 'express' | 'gas' = isStaticGasDeployment() ? 'gas' : 'express';
@@ -280,7 +281,7 @@ export async function fetchCurrentUser(): Promise<OperatorIdentity | null> {
 }
 
 export function isAllowedStockEmail(email: string): boolean {
-  return /^[^\s@]+@[^\s@]+\.[^\s@]+$/i.test(String(email || '').trim());
+  return isOfficialMagicBusEmail(email);
 }
 
 export async function loginWithCredentials(payload: {
@@ -305,6 +306,9 @@ export async function loginWithCredentials(payload: {
     email: res.user.email,
     role: res.user.role as UserRole,
     department: res.user.department,
+    location: res.user.location,
+    permission: res.user.permission,
+    customModules: res.user.customModules,
   });
   return res.user;
 }

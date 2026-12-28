@@ -53,6 +53,13 @@ import {
   generateNextSequence,
 } from './numberGenerator';
 import {
+  AUTH_ERROR_MESSAGES,
+  isOfficialMagicBusEmail,
+  normalizeOfficialEmail,
+  normalizePermissionLevel,
+  normalizeUserRole,
+} from './userPermissions.ts';
+import {
   LEGACY_UNSPECIFIED_VARIANT_ID,
   LEGACY_UNSPECIFIED_VARIANT_SKU,
   buildBrandStockSummary,
@@ -192,7 +199,9 @@ function appendAudit(
 }
 
 function assertRole(operator: OperatorIdentity, allowed: UserRole[]) {
-  if (!allowed.includes(operator.role)) {
+  const operatorCanonical = normalizeUserRole(operator.role);
+  const allowedCanonical = allowed.map((r) => normalizeUserRole(r));
+  if (!allowedCanonical.includes(operatorCanonical)) {
     throw new BrowserApiError(
       `Role "${operator.role}" cannot perform this action. Required: ${allowed.join(' or ')}.`,
       403,
@@ -1874,22 +1883,40 @@ export function handleBrowserStockRequest<T>(
   }
 
   // Users
+  if (cleanPath === '/api/users' && upper === 'GET') {
+    return { users: db.users } as unknown as T;
+  }
+
   if (cleanPath === '/api/users' && upper === 'POST') {
     assertRole(operator, ['Administrator']);
     const b = body as Partial<UserAccount>;
-    if (!b.userName?.trim() || !b.email?.trim() || !b.role) {
+    const cleanEmail = normalizeOfficialEmail(b.email || '');
+    if (!b.userName?.trim() || !cleanEmail || !b.role) {
       throw new Error('Name, Email, and Role are required.');
     }
-    if (db.users.some((u) => u.email.toLowerCase() === b.email!.trim().toLowerCase())) {
-      throw new Error(`User with email ${b.email} already exists.`);
+    if (!isOfficialMagicBusEmail(cleanEmail)) {
+      throw new BrowserApiError(AUTH_ERROR_MESSAGES.INVALID_DOMAIN, 400);
     }
+    if (db.users.some((u) => normalizeOfficialEmail(u.email) === cleanEmail)) {
+      throw new Error(`User with email ${cleanEmail} already exists.`);
+    }
+    const now = new Date().toISOString();
+    const role = normalizeUserRole(b.role);
     const user: UserAccount = {
       userId: generateMasterCode('USR', db.users.map((u) => u.userId), 3),
       userName: b.userName.trim(),
-      email: b.email.trim(),
-      role: b.role,
+      email: cleanEmail,
+      role,
+      location: String(b.location || 'All Locations').trim(),
+      permission: normalizePermissionLevel(b.permission, role),
+      customModules: Array.isArray(b.customModules) ? b.customModules : [],
       department: b.department || '',
       activeStatus: b.activeStatus || 'Active',
+      addedDate: now,
+      addedBy: operator.email || operator.userName,
+      modifiedDate: now,
+      modifiedBy: operator.email || operator.userName,
+      remarks: b.remarks || '',
     };
     db.users.push(user);
     appendAudit(db, operator, 'CREATE_USER', 'UserAccount', user.userId, `Created user ${user.userName}`);
@@ -1902,10 +1929,42 @@ export function handleBrowserStockRequest<T>(
     const userId = decodeURIComponent(cleanPath.slice('/api/users/'.length));
     const idx = db.users.findIndex((u) => u.userId === userId);
     if (idx === -1) throw new Error('User not found.');
-    db.users[idx] = { ...db.users[idx], ...(body as Partial<UserAccount>) };
+    const patch = body as Partial<UserAccount>;
+    if (patch.email !== undefined) {
+      const cleanEmail = normalizeOfficialEmail(patch.email);
+      if (!isOfficialMagicBusEmail(cleanEmail)) {
+        throw new BrowserApiError(AUTH_ERROR_MESSAGES.INVALID_DOMAIN, 400);
+      }
+      if (db.users.some((u, i) => i !== idx && normalizeOfficialEmail(u.email) === cleanEmail)) {
+        throw new Error(`User with email ${cleanEmail} already exists.`);
+      }
+      patch.email = cleanEmail;
+    }
+    db.users[idx] = {
+      ...db.users[idx],
+      ...patch,
+      modifiedDate: new Date().toISOString(),
+      modifiedBy: operator.email || operator.userName,
+    };
     appendAudit(db, operator, 'UPDATE_USER', 'UserAccount', userId, `Updated user ${db.users[idx].userName}`);
     saveBrowserStockDb(db);
     return db.users[idx] as unknown as T;
+  }
+
+  if (cleanPath.startsWith('/api/users/') && upper === 'DELETE') {
+    assertRole(operator, ['Administrator']);
+    const userId = decodeURIComponent(cleanPath.slice('/api/users/'.length));
+    const idx = db.users.findIndex((u) => u.userId === userId);
+    if (idx === -1) throw new Error('User not found.');
+    db.users[idx] = {
+      ...db.users[idx],
+      activeStatus: 'Inactive',
+      modifiedDate: new Date().toISOString(),
+      modifiedBy: operator.email || operator.userName,
+    };
+    appendAudit(db, operator, 'DELETE_USER', 'UserAccount', userId, `Soft-deleted user ${db.users[idx].userName}`);
+    saveBrowserStockDb(db);
+    return { ok: true, user: db.users[idx] } as unknown as T;
   }
 
   // Settings & Backups

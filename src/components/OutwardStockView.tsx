@@ -86,6 +86,7 @@ import {
   formatOtherProjectsSummary,
   getEffectiveIssueDate,
 } from '../utils/issueVariantAvailability';
+import { isAdminRole, normalizeUserRole } from '../utils/userPermissions';
 import { ProjectTransferPanel } from './ProjectTransferPanel';
 import { QuickAddEmployeeModal, type EmployeeSyncMeta } from './QuickAddEmployeeModal';
 import { RequisitionFormModal } from './RequisitionFormModal';
@@ -151,12 +152,13 @@ export function OutwardStockView({
   initialFocusQuery,
   onClearInitialFocus,
 }: OutwardStockViewProps) {
+  const canonicalRole = normalizeUserRole(userRole);
   const canCreate =
-    userRole === 'Administrator' ||
-    userRole === 'Stock Manager' ||
-    userRole === 'Approver';
-  const canApprove = userRole === 'Administrator' || userRole === 'Approver';
-  const isAdmin = userRole === 'Administrator';
+    canonicalRole === 'Admin' ||
+    canonicalRole === 'Store Manager' ||
+    canonicalRole === 'Store Officer';
+  const canApprove = canonicalRole === 'Admin' || canonicalRole === 'Store Manager';
+  const isAdmin = isAdminRole(userRole);
 
   const [activeSection, setActiveSection] = useState<'regular' | 'transfer'>(
     initialSection || 'regular',

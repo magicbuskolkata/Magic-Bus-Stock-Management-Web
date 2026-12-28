@@ -19,6 +19,7 @@ import {
   getVariantDisplayLabel,
   LEGACY_UNSPECIFIED_VARIANT_ID,
 } from '../utils/stockEngine';
+import { isAdminRole, normalizeUserRole } from '../utils/userPermissions';
 import { SearchableSelect } from './SearchableSelect';
 
 interface OpeningStockViewProps {
@@ -34,8 +35,9 @@ export function OpeningStockView({
   onRefresh,
   onNotify,
 }: OpeningStockViewProps) {
-  const canCreate = userRole === 'Administrator' || userRole === 'Stock Manager';
-  const isAdmin = userRole === 'Administrator';
+  const canonicalRole = normalizeUserRole(userRole);
+  const canCreate = canonicalRole === 'Admin' || canonicalRole === 'Store Manager' || canonicalRole === 'Store Officer';
+  const isAdmin = isAdminRole(userRole);
 
   const [openingDate, setOpeningDate] = useState('2026-04-01');
   const [projectId, setProjectId] = useState('');

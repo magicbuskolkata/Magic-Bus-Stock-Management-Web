@@ -57,6 +57,7 @@ import {
 } from '../utils/locationStock';
 import { generateNextSequence } from '../utils/numberGenerator';
 import { formatProjectLabel } from '../utils/stockEngine';
+import { normalizeUserRole } from '../utils/userPermissions';
 import { SearchableSelect } from './SearchableSelect';
 import { type TransferDraftLine, TransferLineItemsEditor } from './TransferLineItemsEditor';
 
@@ -198,11 +199,12 @@ export function ProjectTransferPanel({
   onClearInitialSearch,
   onOpenOutwardIssue,
 }: ProjectTransferPanelProps) {
+  const canonicalRole = normalizeUserRole(userRole);
   const canCreate =
-    userRole === 'Administrator' ||
-    userRole === 'Stock Manager' ||
-    userRole === 'Approver';
-  const canApprove = userRole === 'Administrator' || userRole === 'Approver';
+    canonicalRole === 'Admin' ||
+    canonicalRole === 'Store Manager' ||
+    canonicalRole === 'Store Officer';
+  const canApprove = canonicalRole === 'Admin' || canonicalRole === 'Store Manager';
 
   const transfers = useMemo(
     () => (Array.isArray(db.interProjectTransfers) ? db.interProjectTransfers : []),

@@ -36,12 +36,14 @@
  *                   restoreBackup, validateDatabase, backupAndValidate
  *
  * Security Model:
- *   - Any valid registered email ID with an active User Access record.
- *   - Requires an existing Active row in the "User Access" sheet.
+ *   - Strict official @magicbusindia.org email accounts ONLY.
+ *   - Requires an existing Active row in the "User Permissions" sheet.
  *   - Never auto-creates Administrator (or any) accounts for unregistered emails.
- *   - Server-side role checks enforced on every read/write action.
+ *   - Server-side role, permission, module, and mandatory Location checks
+ *     enforced on every read/write action.
  *   - Expiring session tokens stored in CacheService (6-hour TTL) and checked
- *     against live User Access status/role on every authenticated call.
+ *     against live User Permissions status/role/location/revocation timestamp
+ *     on every authenticated call.
  *   - Optional Script Properties:
  *       REQUIRE_GOOGLE_ID_TOKEN    = "true"  (recommended for direct GitHub Pages)
  *       GOOGLE_OAUTH_CLIENT_ID     = "<id>"  (required audience when verifying ID tokens)
@@ -62,12 +64,15 @@ const STOCK_CONFIG = {
   SPREADSHEET_NAME: 'Stock Register',
   ROOT_FOLDER_NAME: 'Magic Bus Stock Management System',
   TIMEZONE: 'Asia/Kolkata',
-  SCRIPT_VERSION: '2.0.0-standalone',
+  SCRIPT_VERSION: '2.1.0-standalone',
+  ALLOWED_EMAIL_DOMAIN: 'magicbusindia.org',
+  ALL_LOCATIONS: 'All Locations',
   SESSION_TTL_SECONDS: 21600, // 6 hours (CacheService maximum)
   MAX_DRIVE_TRAVERSAL_DEPTH: 10,
   SHEETS: {
     INSTRUCTIONS: 'Instructions',
     USERS: 'User Access',
+    USER_PERMISSIONS: 'User Permissions',
     AUDIT_LOG: 'Audit Trail',
     BACKUPS: 'Backup Log',
     SETTINGS: 'System Settings',
@@ -95,6 +100,11 @@ const SHEET_HEADERS = {
   'User Access': [
     'User ID', 'User Name', 'Email', 'Role', 'Department',
     'Active Status', 'Last Login Time',
+  ],
+  'User Permissions': [
+    'User ID', 'Employee Name', 'Email ID', 'Location', 'Role',
+    'Permission', 'Status', 'Added Date', 'Added By', 'Modified Date',
+    'Modified By', 'Remarks',
   ],
   'Audit Trail': [
     'Log ID', 'Timestamp', 'User ID', 'User Name',
@@ -456,6 +466,85 @@ function ensureMissingSheetHeaders_(sh, expectedHeaders) {
   sh.getRange(1, startCol, 1, missing.length).setValues([missing]).setFontWeight('bold');
 }
 
+function protectUserPermissionsSheet_(ss) {
+  try {
+    const sh = ss.getSheetByName(STOCK_CONFIG.SHEETS.USER_PERMISSIONS);
+    if (!sh || typeof sh.protect !== 'function') return;
+    const protections = typeof sh.getProtections === 'function'
+      ? sh.getProtections(SpreadsheetApp.ProtectionType.SHEET)
+      : [];
+    if (protections && protections.length > 0) return;
+    const protection = sh.protect().setDescription('Protected User Permissions — Administrators only');
+    const me = Session.getEffectiveUser();
+    if (me && typeof protection.addEditor === 'function') {
+      protection.addEditor(me);
+    }
+    if (typeof protection.removeEditors === 'function' && typeof protection.getEditors === 'function') {
+      const editors = protection.getEditors() || [];
+      editors.forEach(function (ed) {
+        if (!me || (ed.getEmail && ed.getEmail() !== me.getEmail())) {
+          protection.removeEditor(ed);
+        }
+      });
+    }
+    if (typeof protection.canDomainEdit === 'function' && protection.canDomainEdit()) {
+      protection.setDomainEdit(false);
+    }
+  } catch (err) {
+    // Non-fatal in restricted or mocked environments
+  }
+}
+
+function ensureUserPermissionsSheet_(ss) {
+  let permSh = ss.getSheetByName(STOCK_CONFIG.SHEETS.USER_PERMISSIONS);
+  if (!permSh) {
+    permSh = ss.insertSheet(STOCK_CONFIG.SHEETS.USER_PERMISSIONS);
+  }
+  const headers = SHEET_HEADERS['User Permissions'];
+  if (permSh.getLastRow() === 0) {
+    permSh.appendRow(headers);
+    permSh.setFrozenRows(1);
+    permSh.getRange(1, 1, 1, headers.length).setFontWeight('bold');
+  } else {
+    ensureMissingSheetHeaders_(permSh, headers);
+  }
+
+  // Non-destructively migrate valid @magicbusindia.org rows from legacy User Access if empty
+  if (permSh.getLastRow() <= 1) {
+    const legacySh = ss.getSheetByName(STOCK_CONFIG.SHEETS.USERS);
+    if (legacySh && legacySh.getLastRow() > 1) {
+      const legacyObjs = getSheetObjects_(ss, STOCK_CONFIG.SHEETS.USERS, SHEET_HEADERS['User Access']);
+      const now = new Date().toISOString();
+      const seenEmails = {};
+      legacyObjs.forEach(function (o) {
+        const emailLower = String(pickField_(o, ['Email', 'Email ID']) || '').trim().toLowerCase();
+        if (!isAllowedStockEmail_(emailLower) || seenEmails[emailLower]) return;
+        seenEmails[emailLower] = true;
+        const rawRole = String(pickField_(o, ['Role']) || 'Viewer');
+        const role = normalizeRole_(rawRole);
+        const perm = role === 'Viewer' ? 'Read Only' : 'Full Access';
+        const loc = role === 'Admin' && perm === 'Full Access' ? STOCK_CONFIG.ALL_LOCATIONS : '';
+        appendRowByHeaders_(permSh, headers, {
+          'User ID': String(pickField_(o, ['User ID']) || ''),
+          'Employee Name': String(pickField_(o, ['User Name', 'Employee Name']) || ''),
+          'Email ID': emailLower,
+          'Location': loc,
+          'Role': role,
+          'Permission': perm,
+          'Status': String(pickField_(o, ['Active Status', 'Status']) || 'Active'),
+          'Added Date': now,
+          'Added By': 'Migration from User Access',
+          'Modified Date': now,
+          'Modified By': 'Migration from User Access',
+          'Remarks': String(pickField_(o, ['Department']) || ''),
+        });
+      });
+    }
+  }
+  protectUserPermissionsSheet_(ss);
+  return permSh;
+}
+
 function initializeSheets_(ss) {
   Object.keys(SHEET_HEADERS).forEach(function (sheetName) {
     let sh = ss.getSheetByName(sheetName);
@@ -470,6 +559,7 @@ function initializeSheets_(ss) {
       ensureMissingSheetHeaders_(sh, SHEET_HEADERS[sheetName]);
     }
   });
+  ensureUserPermissionsSheet_(ss);
 }
 
 function seedDefaultMastersIfEmpty_(ss) {
@@ -505,9 +595,27 @@ function seedDefaultMastersIfEmpty_(ss) {
   if (userSh && userSh.getLastRow() <= 1) {
     const now = new Date().toISOString();
     const defaultUsers = [
-      ['USR-001', 'Magic Bus Admin', 'sanju.kumar@magicbusindia.org', 'Administrator', 'Operations & Inventory', 'Active', now],
+      ['USR-001', 'Magic Bus Admin', 'sanju.kumar@magicbusindia.org', 'Admin', 'Operations & Inventory', 'Active', now],
     ];
     userSh.getRange(2, 1, defaultUsers.length, 7).setValues(defaultUsers);
+  }
+  const permSh = ensureUserPermissionsSheet_(ss);
+  if (permSh && permSh.getLastRow() <= 1) {
+    const now = new Date().toISOString();
+    appendRowByHeaders_(permSh, SHEET_HEADERS['User Permissions'], {
+      'User ID': 'USR-001',
+      'Employee Name': 'Magic Bus Admin',
+      'Email ID': 'sanju.kumar@magicbusindia.org',
+      'Location': STOCK_CONFIG.ALL_LOCATIONS,
+      'Role': 'Admin',
+      'Permission': 'Full Access',
+      'Status': 'Active',
+      'Added Date': now,
+      'Added By': 'System',
+      'Modified Date': now,
+      'Modified By': 'System',
+      'Remarks': 'Initial Administrator account',
+    });
   }
 
   const setSh = ss.getSheetByName(STOCK_CONFIG.SHEETS.SETTINGS);
@@ -655,23 +763,30 @@ function handleStockGet_(rawAction, params) {
   if (actionLower === 'me') {
     return { ok: true, user: user };
   }
+  if (actionLower === 'getusers') {
+    requireUserManagementPermission_(user);
+    return { ok: true, users: readUsers_(ss) };
+  }
   if (actionLower === 'bootstrap') {
-    return { ok: true, data: buildFullDatabasePayload_(ss) };
+    const fullDb = buildFullDatabasePayload_(ss);
+    return { ok: true, data: scopeDatabasePayloadForUser_(fullDb, user) };
   }
   if (actionLower === 'getinstructions') {
     return { ok: true, instructions: readInstructions_(ss) };
   }
   if (actionLower === 'getschema') {
-    requireRole_(user, ['Administrator', 'Stock Manager', 'Approver']);
+    requireRole_(user, ['Admin', 'Store Manager']);
     return { ok: true, schema: auditSheetHeaders_(ss), expectedHeaders: SHEET_HEADERS };
   }
   if (actionLower === 'validatedatabase') {
-    requireRole_(user, ['Administrator']);
+    requireRole_(user, ['Admin']);
     return validateStockDatabase();
   }
   if (actionLower === 'getlocationstock') {
-    const dbLoc = buildFullDatabasePayload_(ss);
-    return Object.assign({ ok: true }, getLocationStockPayloadGas_(dbLoc, params || {}));
+    requireModulePermission_(user, 'reports', 'read');
+    assertQueryLocationAllowed_(user, params.locationId || '', ss);
+    const dbLoc = scopeDatabasePayloadForUser_(buildFullDatabasePayload_(ss), user);
+    return Object.assign({ ok: true }, getLocationStockPayloadGas_(dbLoc, enforceQueryLocation_(user, params || {})));
   }
   if (actionLower === 'getvariants') {
     const itemId = String(params.itemId || '').trim();
@@ -690,16 +805,21 @@ function handleStockGet_(rawAction, params) {
     if (!projectId || !itemId) {
       return { ok: false, error: 'projectId and itemId are required.' };
     }
-    const db = buildFullDatabasePayload_(ss);
+    assertQueryLocationAllowed_(user, params.locationId || '', ss);
+    const db = scopeDatabasePayloadForUser_(buildFullDatabasePayload_(ss), user);
     const bal = calculateProjectItemBalance_(projectId, itemId, db, variantId);
     return Object.assign({ ok: true, projectId: projectId, itemId: itemId, variantId: variantId }, bal);
   }
   if (actionLower === 'getinwardsstock') {
+    requireModulePermission_(user, 'inwards', 'read');
+    const locations = readLocations_(ss);
     const projMapIn = {};
     readProjects_(ss).forEach(function (p) { projMapIn[p.projectId] = p.projectName; });
     const itemMapIn = {};
     readItems_(ss).forEach(function (it) { itemMapIn[it.itemId] = it; });
-    const inwardsRows = readInwardsStock_(ss).map(function (r) {
+    const inwardsRows = readInwardsStock_(ss).filter(function (r) {
+      return isRecordVisibleForUserLocation_(user, r.locationId, r.receivingLocation, locations);
+    }).map(function (r) {
       const it = itemMapIn[r.itemId];
       return Object.assign({}, r, {
         projectName: projMapIn[r.projectId] || r.projectName,
@@ -714,13 +834,17 @@ function handleStockGet_(rawAction, params) {
     );
   }
   if (actionLower === 'getoutwardsstock') {
+    requireModulePermission_(user, 'outwards', 'read');
+    const locations = readLocations_(ss);
     const projMapOut = {};
     readProjects_(ss).forEach(function (p) { projMapOut[p.projectId] = p.projectName; });
     const itemMapOut = {};
     readItems_(ss).forEach(function (it) { itemMapOut[it.itemId] = it; });
     const empMapOut = {};
     readEmployees_(ss).forEach(function (em) { empMapOut[em.employeeId] = em.employeeName; });
-    const outwardsRows = readOutwardsStock_(ss).map(function (r) {
+    const outwardsRows = readOutwardsStock_(ss).filter(function (r) {
+      return isRecordVisibleForUserLocation_(user, r.locationId, r.locationName, locations);
+    }).map(function (r) {
       const it = itemMapOut[r.itemId];
       return Object.assign({}, r, {
         projectName: projMapOut[r.projectId] || r.projectName,
@@ -736,14 +860,24 @@ function handleStockGet_(rawAction, params) {
     );
   }
   if (actionLower === 'getinterprojecttransfers') {
-    const pagedTrf = paginateRows_(buildEnrichedTransfers_(ss), params);
+    requireModulePermission_(user, 'transfers', 'read');
+    const locations = readLocations_(ss);
+    const trfRows = buildEnrichedTransfers_(ss).filter(function (t) {
+      return (
+        isRecordVisibleForUserLocation_(user, t.sourceLocationId, t.sourceLocationName, locations) ||
+        isRecordVisibleForUserLocation_(user, t.destinationLocationId, t.destinationLocationName, locations)
+      );
+    });
+    const pagedTrf = paginateRows_(trfRows, params);
     return Object.assign(
       { ok: true, sheet: STOCK_CONFIG.SHEETS.INTER_PROJECT_TRANSFERS, interProjectTransfers: pagedTrf.rows },
       pagedTrf.pagination ? { pagination: pagedTrf.pagination } : {}
     );
   }
   if (actionLower === 'getstocksummary') {
-    const db = buildFullDatabasePayload_(ss);
+    requireModulePermission_(user, 'reports', 'read');
+    assertQueryLocationAllowed_(user, params.locationId || '', ss);
+    const db = scopeDatabasePayloadForUser_(buildFullDatabasePayload_(ss), user);
     return {
       ok: true,
       stockSummary: computeStockSummaryRows_(db, {
@@ -752,11 +886,13 @@ function handleStockGet_(rawAction, params) {
         itemId: params.itemId || '',
         variantId: params.variantId || '',
       }),
-      sheetRows: readStockSummary_(ss),
+      sheetRows: isGlobalLocationAccess_(user) ? readStockSummary_(ss) : [],
     };
   }
   if (actionLower === 'getstockledger') {
-    const db = buildFullDatabasePayload_(ss);
+    requireModulePermission_(user, 'reports', 'read');
+    assertQueryLocationAllowed_(user, params.locationId || '', ss);
+    const db = scopeDatabasePayloadForUser_(buildFullDatabasePayload_(ss), user);
     return {
       ok: true,
       ledger: computeProjectItemLedger_(db, {
@@ -768,17 +904,20 @@ function handleStockGet_(rawAction, params) {
     };
   }
   if (actionLower === 'getreports') {
-    const db = buildFullDatabasePayload_(ss);
+    requireModulePermission_(user, 'reports', 'read');
+    assertQueryLocationAllowed_(user, params.locationId || '', ss);
+    const db = scopeDatabasePayloadForUser_(buildFullDatabasePayload_(ss), user);
     return {
       ok: true,
-      report: generateServerReport_(db, params.reportType || 'category-stock', params),
+      report: generateServerReport_(db, params.reportType || 'category-stock', enforceQueryLocation_(user, params)),
     };
   }
   if (actionLower === 'getdocument') {
+    requireModulePermission_(user, 'documents', 'read');
     return { ok: true, document: retrieveDriveDocument_(params.fileId) };
   }
   if (actionLower === 'getauditlogs') {
-    requireRole_(user, ['Administrator', 'Stock Manager', 'Approver']);
+    requireModulePermission_(user, 'audit', 'read');
     const pagedAudit = paginateRows_(readAuditLogs_(ss), params);
     return Object.assign(
       { ok: true, auditLogs: pagedAudit.rows },
@@ -829,25 +968,31 @@ function doPost(e) {
     switch (action) {
       case 'me':
         return jsonResponse_({ ok: true, user: user });
+      case 'getUsers':
+        requireUserManagementPermission_(user);
+        return jsonResponse_({ ok: true, users: readUsers_(ss) });
       case 'bootstrap':
-        return jsonResponse_({ ok: true, data: buildFullDatabasePayload_(ss) });
+        return jsonResponse_({ ok: true, data: scopeDatabasePayloadForUser_(buildFullDatabasePayload_(ss), user) });
       case 'getInstructions':
         return jsonResponse_({ ok: true, instructions: readInstructions_(ss) });
       case 'getSchema':
-        requireRole_(user, ['Administrator', 'Stock Manager', 'Approver']);
+        requireRole_(user, ['Admin', 'Store Manager']);
         return jsonResponse_({ ok: true, schema: auditSheetHeaders_(ss), expectedHeaders: SHEET_HEADERS });
       case 'validateDatabase':
-        requireRole_(user, ['Administrator']);
+        requireRole_(user, ['Admin']);
         return jsonResponse_(validateStockDatabase());
       case 'backupAndValidate':
-        requireRole_(user, ['Administrator']);
+        requireModulePermission_(user, 'backups', 'write');
+        requireRole_(user, ['Admin']);
         return jsonResponse_(backupAndValidateDatabase(user.userName));
       case 'getStockSummary': {
-        const dbSummary = buildFullDatabasePayload_(ss);
+        requireModulePermission_(user, 'reports', 'read');
+        assertQueryLocationAllowed_(user, (payload.filter && payload.filter.locationId) || payload.locationId || '', ss);
+        const dbSummary = scopeDatabasePayloadForUser_(buildFullDatabasePayload_(ss), user);
         return jsonResponse_({
           ok: true,
-          stockSummary: computeStockSummaryRows_(dbSummary, payload.filter || {}),
-          sheetRows: readStockSummary_(ss),
+          stockSummary: computeStockSummaryRows_(dbSummary, enforceQueryLocation_(user, payload.filter || {})),
+          sheetRows: isGlobalLocationAccess_(user) ? readStockSummary_(ss) : [],
         });
       }
       case 'getVariantStock': {
@@ -857,7 +1002,8 @@ function doPost(e) {
         const vId = String((filterObj && filterObj.variantId) || '').trim();
         const lId = String((filterObj && filterObj.locationId) || '').trim();
         if (!pId || !iId) throw new Error('projectId and itemId are required.');
-        const dbVar = buildFullDatabasePayload_(ss);
+        assertQueryLocationAllowed_(user, lId, ss);
+        const dbVar = scopeDatabasePayloadForUser_(buildFullDatabasePayload_(ss), user);
         const projectBal = calculateProjectItemBalance_(pId, iId, dbVar, vId);
         if (lId) {
           const locBal = calculateProjectLocationItemBalanceGas_(pId, lId, iId, dbVar, vId);
@@ -878,16 +1024,19 @@ function doPost(e) {
         return jsonResponse_(Object.assign({ ok: true, projectId: pId, itemId: iId, variantId: vId }, projectBal));
       }
       case 'getLocationStock': {
-        const dbLoc = buildFullDatabasePayload_(ss);
-        return jsonResponse_(Object.assign({ ok: true }, getLocationStockPayloadGas_(dbLoc, payload || {})));
+        requireModulePermission_(user, 'reports', 'read');
+        assertQueryLocationAllowed_(user, (payload.filter && payload.filter.locationId) || payload.locationId || '', ss);
+        const dbLoc = scopeDatabasePayloadForUser_(buildFullDatabasePayload_(ss), user);
+        return jsonResponse_(Object.assign({ ok: true }, getLocationStockPayloadGas_(dbLoc, enforceQueryLocation_(user, payload || {}))));
       }
       case 'refreshStockSummary': {
-        requireRole_(user, ['Administrator', 'Stock Manager', 'Approver']);
+        requireModulePermission_(user, 'reports', 'write');
+        requireRole_(user, ['Admin', 'Store Manager']);
         const refreshed = refreshStockSummarySheet_(ss);
         return jsonResponse_({ ok: true, stockSummary: refreshed, count: refreshed.length });
       }
       case 'getAuditLogs': {
-        requireRole_(user, ['Administrator', 'Stock Manager', 'Approver']);
+        requireModulePermission_(user, 'audit', 'read');
         const pagedAuditPost = paginateRows_(readAuditLogs_(ss), payload);
         return jsonResponse_(
           Object.assign(
@@ -899,10 +1048,12 @@ function doPost(e) {
 
       // Master Data
       case 'createItem':
-        requireRole_(user, ['Administrator', 'Stock Manager']);
+        requireModulePermission_(user, 'masters', 'write');
+        requireRole_(user, ['Admin', 'Store Manager']);
         return jsonResponse_({ ok: true, data: createItem_(ss, payload.data, user) });
       case 'updateItem':
-        requireRole_(user, ['Administrator', 'Stock Manager']);
+        requireModulePermission_(user, 'masters', 'write');
+        requireRole_(user, ['Admin', 'Store Manager']);
         return jsonResponse_({ ok: true, data: updateItem_(ss, payload.itemId, payload.data, user) });
 
       case 'getVariants': {
@@ -917,39 +1068,50 @@ function doPost(e) {
         return jsonResponse_({ ok: true, variants: variants });
       }
       case 'createVariant':
-        requireRole_(user, ['Administrator', 'Stock Manager']);
+        requireModulePermission_(user, 'masters', 'write');
+        requireRole_(user, ['Admin', 'Store Manager']);
         return jsonResponse_({ ok: true, data: createVariant_(ss, payload.data, user) });
       case 'updateVariant':
-        requireRole_(user, ['Administrator', 'Stock Manager']);
+        requireModulePermission_(user, 'masters', 'write');
+        requireRole_(user, ['Admin', 'Store Manager']);
         return jsonResponse_({ ok: true, data: updateVariant_(ss, payload.variantId, payload.data, user) });
       case 'assignHistoricalVariant':
-        requireRole_(user, ['Administrator']);
+        requireModulePermission_(user, 'masters', 'write');
+        requireRole_(user, ['Admin']);
         return jsonResponse_({ ok: true, data: assignHistoricalVariant_(ss, payload.data || payload, user) });
 
       case 'createProject':
-        requireRole_(user, ['Administrator']);
+        requireModulePermission_(user, 'masters', 'write');
+        requireRole_(user, ['Admin']);
         return jsonResponse_({ ok: true, data: createProject_(ss, payload.data, user) });
       case 'updateProject':
-        requireRole_(user, ['Administrator']);
+        requireModulePermission_(user, 'masters', 'write');
+        requireRole_(user, ['Admin']);
         return jsonResponse_({ ok: true, data: updateProject_(ss, payload.projectId, payload.data, user) });
       case 'importProjects':
-        requireRole_(user, ['Administrator']);
+        requireModulePermission_(user, 'masters', 'write');
+        requireRole_(user, ['Admin']);
         return jsonResponse_({ ok: true, data: importProjects_(ss, payload.rows || [], user) });
 
       case 'createCategory':
-        requireRole_(user, ['Administrator', 'Stock Manager']);
+        requireModulePermission_(user, 'masters', 'write');
+        requireRole_(user, ['Admin', 'Store Manager']);
         return jsonResponse_({ ok: true, data: createCategory_(ss, payload.data, user) });
       case 'createUnit':
-        requireRole_(user, ['Administrator', 'Stock Manager']);
+        requireModulePermission_(user, 'masters', 'write');
+        requireRole_(user, ['Admin', 'Store Manager']);
         return jsonResponse_({ ok: true, data: createUnit_(ss, payload.data) });
       case 'createEmployee':
-        requireRole_(user, ['Administrator', 'Stock Manager', 'Approver']);
+        requireModulePermission_(user, 'masters', 'write');
+        requireRole_(user, ['Admin', 'Store Manager', 'Store Officer']);
         return jsonResponse_({ ok: true, data: createEmployee_(ss, payload.data, user) });
       case 'updateEmployee':
-        requireRole_(user, ['Administrator', 'Stock Manager']);
+        requireModulePermission_(user, 'masters', 'write');
+        requireRole_(user, ['Admin', 'Store Manager']);
         return jsonResponse_({ ok: true, data: updateEmployee_(ss, payload.employeeId, payload.data, user) });
       case 'deleteEmployee':
-        requireRole_(user, ['Administrator', 'Stock Manager']);
+        requireModulePermission_(user, 'masters', 'write');
+        requireRole_(user, ['Admin', 'Store Manager']);
         return jsonResponse_({ ok: true, data: deleteEmployee_(ss, payload.employeeId, user) });
       case 'getLocations': {
         const activeOnlyLoc = Boolean((payload.filter && payload.filter.activeOnly) || payload.activeOnly);
@@ -963,34 +1125,49 @@ function doPost(e) {
         });
       }
       case 'createLocation':
-        requireRole_(user, ['Administrator']);
+        requireModulePermission_(user, 'masters', 'write');
+        requireRole_(user, ['Admin']);
         return jsonResponse_({ ok: true, data: createLocation_(ss, payload.data, user) });
       case 'updateLocation':
-        requireRole_(user, ['Administrator']);
+        requireModulePermission_(user, 'masters', 'write');
+        requireRole_(user, ['Admin']);
         return jsonResponse_({ ok: true, data: updateLocation_(ss, payload.locationId, payload.data, user) });
 
       // Opening Stock
       case 'addOpeningStock':
-        requireRole_(user, ['Administrator', 'Stock Manager']);
+        requireModulePermission_(user, 'opening', 'write');
+        requireRole_(user, ['Admin', 'Store Manager', 'Store Officer']);
+        assertPayloadLocationAllowed_(user, payload.data && payload.data.locationId, payload.data && payload.data.locationName, ss);
         return jsonResponse_(
           executeIdempotentWrite_('addOpeningStock', user, payload, function () {
             return { ok: true, data: addOpeningStock_(ss, payload.data, user) };
           })
         );
-      case 'editOpeningStock':
-        requireRole_(user, ['Administrator']);
+      case 'editOpeningStock': {
+        requireModulePermission_(user, 'opening', 'write');
+        requireRole_(user, ['Admin']);
+        const existingOp = readOpeningStock_(ss).find(function (o) { return o.openingEntryId === payload.openingEntryId; });
+        if (existingOp) assertPayloadLocationAllowed_(user, existingOp.locationId, existingOp.locationName, ss);
+        if (payload.data && (payload.data.locationId || payload.data.locationName)) {
+          assertPayloadLocationAllowed_(user, payload.data.locationId, payload.data.locationName, ss);
+        }
         return jsonResponse_({
           ok: true,
           data: editOpeningStock_(ss, payload.openingEntryId, payload.data, user),
         });
+      }
 
       // Inward Stock / GRN
       case 'getInwardsStock': {
+        requireModulePermission_(user, 'inwards', 'read');
+        const locsIn = readLocations_(ss);
         const projMapIn = {};
         readProjects_(ss).forEach(function (p) { projMapIn[p.projectId] = p.projectName; });
         const itemMapIn = {};
         readItems_(ss).forEach(function (it) { itemMapIn[it.itemId] = it; });
-        const inwardsRows = readInwardsStock_(ss).map(function (r) {
+        const inwardsRows = readInwardsStock_(ss).filter(function (r) {
+          return isRecordVisibleForUserLocation_(user, r.locationId, r.receivingLocation, locsIn);
+        }).map(function (r) {
           const it = itemMapIn[r.itemId];
           return Object.assign({}, r, {
             projectName: projMapIn[r.projectId] || r.projectName,
@@ -1007,28 +1184,38 @@ function doPost(e) {
         );
       }
       case 'createInward':
-        requireRole_(user, ['Administrator', 'Stock Manager']);
+        requireModulePermission_(user, 'inwards', 'write');
+        requireRole_(user, ['Admin', 'Store Manager', 'Store Officer']);
+        assertPayloadLocationAllowed_(user, payload.data && payload.data.locationId, payload.data && payload.data.receivingLocation, ss);
         return jsonResponse_(
           executeIdempotentWrite_('createInward', user, payload, function () {
             return { ok: true, data: createInward_(ss, payload.data, user) };
           })
         );
-      case 'updateInwardStatus':
-        requireRole_(user, ['Administrator', 'Stock Manager']);
+      case 'updateInwardStatus': {
+        requireModulePermission_(user, 'inwards', 'write');
+        requireRole_(user, ['Admin', 'Store Manager', 'Store Officer']);
+        const existingIn = readInwardsStock_(ss).find(function (r) { return r.inwardEntryId === payload.inwardEntryId; });
+        if (existingIn) assertPayloadLocationAllowed_(user, existingIn.locationId, existingIn.receivingLocation, ss);
         return jsonResponse_({
           ok: true,
           data: updateInwardStatus_(ss, payload.inwardEntryId, payload.data, user),
         });
+      }
 
       // Outward Stock / Issue
       case 'getOutwardsStock': {
+        requireModulePermission_(user, 'outwards', 'read');
+        const locsOut = readLocations_(ss);
         const projMapOut = {};
         readProjects_(ss).forEach(function (p) { projMapOut[p.projectId] = p.projectName; });
         const itemMapOut = {};
         readItems_(ss).forEach(function (it) { itemMapOut[it.itemId] = it; });
         const empMapOut = {};
         readEmployees_(ss).forEach(function (em) { empMapOut[em.employeeId] = em.employeeName; });
-        const outwardsRows = readOutwardsStock_(ss).map(function (r) {
+        const outwardsRows = readOutwardsStock_(ss).filter(function (r) {
+          return isRecordVisibleForUserLocation_(user, r.locationId, r.locationName, locsOut);
+        }).map(function (r) {
           const it = itemMapOut[r.itemId];
           return Object.assign({}, r, {
             projectName: projMapOut[r.projectId] || r.projectName,
@@ -1046,26 +1233,48 @@ function doPost(e) {
         );
       }
       case 'createOutward':
-        requireRole_(user, ['Administrator', 'Stock Manager', 'Approver']);
+        requireModulePermission_(user, 'outwards', 'write');
+        requireRole_(user, ['Admin', 'Store Manager', 'Store Officer']);
+        assertPayloadLocationAllowed_(user, payload.data && payload.data.locationId, payload.data && payload.data.locationName, ss);
         return jsonResponse_(
           executeIdempotentWrite_('createOutward', user, payload, function () {
             return { ok: true, data: createOutward_(ss, payload.data, user) };
           })
         );
-      case 'outwardAction':
-        requireRole_(user, ['Administrator', 'Stock Manager', 'Approver']);
+      case 'outwardAction': {
+        requireModulePermission_(user, 'outwards', 'write');
+        const outActName = String((payload.data && payload.data.action) || '').toLowerCase();
+        if (outActName === 'approve' || outActName === 'reject') {
+          requireRole_(user, ['Admin', 'Store Manager']);
+        } else {
+          requireRole_(user, ['Admin', 'Store Manager', 'Store Officer']);
+        }
+        const existingOutAct = readOutwardsStock_(ss).find(function (r) { return r.issueNumber === payload.issueNumber; });
+        if (existingOutAct) assertPayloadLocationAllowed_(user, existingOutAct.locationId, existingOutAct.locationName, ss);
         return jsonResponse_({
           ok: true,
           data: handleOutwardAction_(ss, payload.issueNumber, payload.data, user),
         });
-      case 'updateOutward':
-        requireRole_(user, ['Administrator', 'Stock Manager', 'Approver']);
+      }
+      case 'updateOutward': {
+        requireModulePermission_(user, 'outwards', 'write');
+        requireRole_(user, ['Admin', 'Store Manager', 'Store Officer']);
+        const existingOutUpd = readOutwardsStock_(ss).find(function (r) { return r.issueNumber === payload.issueNumber; });
+        if (existingOutUpd) assertPayloadLocationAllowed_(user, existingOutUpd.locationId, existingOutUpd.locationName, ss);
+        if (payload.data && (payload.data.locationId || payload.data.locationName)) {
+          assertPayloadLocationAllowed_(user, payload.data.locationId, payload.data.locationName, ss);
+        }
         return jsonResponse_({
           ok: true,
           data: updateOutward_(ss, payload.issueNumber, payload.data, user),
         });
+      }
       case 'upsertOutwards':
-        requireRole_(user, ['Administrator', 'Stock Manager', 'Approver']);
+        requireModulePermission_(user, 'outwards', 'write');
+        requireRole_(user, ['Admin', 'Store Manager', 'Store Officer']);
+        (payload.entries || []).forEach(function (entry) {
+          assertPayloadLocationAllowed_(user, entry && entry.locationId, entry && entry.locationName, ss);
+        });
         return jsonResponse_({
           ok: true,
           data: upsertOutwards_(ss, payload.entries, user),
@@ -1073,7 +1282,15 @@ function doPost(e) {
 
       // Inter-Project Stock Transfers
       case 'getInterProjectTransfers': {
-        const pagedTrfPost = paginateRows_(buildEnrichedTransfers_(ss), payload);
+        requireModulePermission_(user, 'transfers', 'read');
+        const locsTrf = readLocations_(ss);
+        const visibleTrf = buildEnrichedTransfers_(ss).filter(function (t) {
+          return (
+            isRecordVisibleForUserLocation_(user, t.sourceLocationId, t.sourceLocationName, locsTrf) ||
+            isRecordVisibleForUserLocation_(user, t.destinationLocationId, t.destinationLocationName, locsTrf)
+          );
+        });
+        const pagedTrfPost = paginateRows_(visibleTrf, payload);
         return jsonResponse_(
           Object.assign(
             { ok: true, sheet: STOCK_CONFIG.SHEETS.INTER_PROJECT_TRANSFERS, interProjectTransfers: pagedTrfPost.rows },
@@ -1082,26 +1299,63 @@ function doPost(e) {
         );
       }
       case 'createTransfer':
-        requireRole_(user, ['Administrator', 'Stock Manager', 'Approver']);
+        requireModulePermission_(user, 'transfers', 'write');
+        requireRole_(user, ['Admin', 'Store Manager', 'Store Officer']);
+        if (!isGlobalLocationAccess_(user)) {
+          const locsCreateTrf = readLocations_(ss);
+          const srcOk = isRecordVisibleForUserLocation_(user, payload.data && payload.data.sourceLocationId, payload.data && payload.data.sourceLocationName, locsCreateTrf);
+          const dstOk = isRecordVisibleForUserLocation_(user, payload.data && payload.data.destinationLocationId, payload.data && payload.data.destinationLocationName, locsCreateTrf);
+          if (!srcOk && !dstOk) {
+            throw new Error('Access denied. Your account is restricted to its assigned Location.');
+          }
+        }
         return jsonResponse_(
           executeIdempotentWrite_('createTransfer', user, payload, function () {
             return { ok: true, data: createTransfer_(ss, payload.data, user) };
           })
         );
-      case 'transferAction':
-        requireRole_(user, ['Administrator', 'Stock Manager', 'Approver']);
+      case 'transferAction': {
+        requireModulePermission_(user, 'transfers', 'write');
+        const trfActName = String((payload.data && payload.data.action) || '').toLowerCase();
+        if (trfActName === 'approve' || trfActName === 'reject') {
+          requireRole_(user, ['Admin', 'Store Manager']);
+        } else {
+          requireRole_(user, ['Admin', 'Store Manager', 'Store Officer']);
+        }
+        const existingTrfAct = readInterProjectTransfers_(ss).find(function (t) { return t.transferNumber === payload.transferNumber; });
+        if (existingTrfAct && !isGlobalLocationAccess_(user)) {
+          const locsTA = readLocations_(ss);
+          const srcOk = isRecordVisibleForUserLocation_(user, existingTrfAct.sourceLocationId, existingTrfAct.sourceLocationName, locsTA);
+          const dstOk = isRecordVisibleForUserLocation_(user, existingTrfAct.destinationLocationId, existingTrfAct.destinationLocationName, locsTA);
+          if (!srcOk && !dstOk) {
+            throw new Error('Access denied. Your account is restricted to its assigned Location.');
+          }
+        }
         return jsonResponse_({
           ok: true,
           data: handleTransferAction_(ss, payload.transferNumber, payload.data, user),
         });
-      case 'updateTransfer':
-        requireRole_(user, ['Administrator', 'Stock Manager', 'Approver']);
+      }
+      case 'updateTransfer': {
+        requireModulePermission_(user, 'transfers', 'write');
+        requireRole_(user, ['Admin', 'Store Manager', 'Store Officer']);
+        const existingTrfUpd = readInterProjectTransfers_(ss).find(function (t) { return t.transferNumber === payload.transferNumber; });
+        if (existingTrfUpd && !isGlobalLocationAccess_(user)) {
+          const locsTU = readLocations_(ss);
+          const srcOk = isRecordVisibleForUserLocation_(user, existingTrfUpd.sourceLocationId, existingTrfUpd.sourceLocationName, locsTU);
+          const dstOk = isRecordVisibleForUserLocation_(user, existingTrfUpd.destinationLocationId, existingTrfUpd.destinationLocationName, locsTU);
+          if (!srcOk && !dstOk) {
+            throw new Error('Access denied. Your account is restricted to its assigned Location.');
+          }
+        }
         return jsonResponse_({
           ok: true,
           data: updateTransfer_(ss, payload.transferNumber, payload.data, user),
         });
+      }
       case 'upsertTransfers':
-        requireRole_(user, ['Administrator', 'Stock Manager', 'Approver']);
+        requireModulePermission_(user, 'transfers', 'write');
+        requireRole_(user, ['Admin', 'Store Manager', 'Store Officer']);
         return jsonResponse_({
           ok: true,
           data: upsertTransfers_(ss, payload.entries, user),
@@ -1109,7 +1363,7 @@ function doPost(e) {
 
       // Number Generation
       case 'generateNumber':
-        requireRole_(user, ['Administrator', 'Stock Manager', 'Approver']);
+        requireRole_(user, ['Admin', 'Store Manager', 'Store Officer']);
         return jsonResponse_({
           ok: true,
           number: generateSequentialNumber_(
@@ -1121,49 +1375,65 @@ function doPost(e) {
 
       // PDF Upload, Retrieval & Extraction
       case 'uploadDocument':
-        requireRole_(user, ['Administrator', 'Stock Manager', 'Approver']);
+        requireModulePermission_(user, 'documents', 'write');
+        requireRole_(user, ['Admin', 'Store Manager', 'Store Officer']);
         return jsonResponse_({ ok: true, data: uploadDriveDocument_(ss, payload, user) });
       case 'getDocument':
-        requireRole_(user, ['Administrator', 'Stock Manager', 'Approver', 'Viewer']);
+        requireModulePermission_(user, 'documents', 'read');
         return jsonResponse_({ ok: true, data: retrieveDriveDocument_(payload.fileId) });
       case 'extractPoPdf':
-        requireRole_(user, ['Administrator', 'Stock Manager']);
+        requireModulePermission_(user, 'inwards', 'write');
+        requireRole_(user, ['Admin', 'Store Manager', 'Store Officer']);
         return jsonResponse_({ ok: true, documents: processPdfBatch_(ss, payload.files || [], 'PO', user) });
       case 'extractDispatchPdf':
-        requireRole_(user, ['Administrator', 'Stock Manager', 'Approver']);
+        requireModulePermission_(user, 'outwards', 'write');
+        requireRole_(user, ['Admin', 'Store Manager', 'Store Officer']);
         return jsonResponse_({ ok: true, documents: processPdfBatch_(ss, payload.files || [], 'DISPATCH', user) });
 
       // Reports & Stock Calculations
       case 'getStockLedger':
+        requireModulePermission_(user, 'reports', 'read');
+        assertQueryLocationAllowed_(user, (payload.filter && payload.filter.locationId) || '', ss);
         return jsonResponse_({
           ok: true,
-          ledger: computeProjectItemLedger_(buildFullDatabasePayload_(ss), payload.filter || {}),
+          ledger: computeProjectItemLedger_(
+            scopeDatabasePayloadForUser_(buildFullDatabasePayload_(ss), user),
+            enforceQueryLocation_(user, payload.filter || {})
+          ),
         });
       case 'getReports':
+        requireModulePermission_(user, 'reports', 'read');
+        assertQueryLocationAllowed_(user, (payload.filter && payload.filter.locationId) || '', ss);
         return jsonResponse_({
           ok: true,
           report: generateServerReport_(
-            buildFullDatabasePayload_(ss),
+            scopeDatabasePayloadForUser_(buildFullDatabasePayload_(ss), user),
             payload.reportType || 'category-stock',
-            payload.filter || {}
+            enforceQueryLocation_(user, payload.filter || {})
           ),
         });
 
       // Users, Settings & Backups
       case 'createUser':
-        requireRole_(user, ['Administrator']);
+        requireUserManagementPermission_(user);
         return jsonResponse_({ ok: true, data: createUser_(ss, payload.data, user) });
       case 'updateUser':
-        requireRole_(user, ['Administrator']);
+        requireUserManagementPermission_(user);
         return jsonResponse_({ ok: true, data: updateUser_(ss, payload.userId, payload.data, user) });
+      case 'deleteUser':
+        requireUserManagementPermission_(user);
+        return jsonResponse_({ ok: true, data: deleteUser_(ss, payload.userId, user, payload.hardDelete === true) });
       case 'updateSettings':
-        requireRole_(user, ['Administrator']);
+        requireModulePermission_(user, 'settings', 'write');
+        requireRole_(user, ['Admin']);
         return jsonResponse_({ ok: true, data: updateSettings_(ss, payload.data, user) });
       case 'dailyBackup':
-        requireRole_(user, ['Administrator']);
+        requireModulePermission_(user, 'backups', 'write');
+        requireRole_(user, ['Admin']);
         return jsonResponse_({ ok: true, data: runDailyBackup(user.userName) });
       case 'restoreBackup':
-        requireRole_(user, ['Administrator']);
+        requireModulePermission_(user, 'backups', 'write');
+        requireRole_(user, ['Admin']);
         return jsonResponse_({ ok: true, data: restoreBackupFromDrive_(ss, payload.filename, user) });
 
       default:
@@ -1246,7 +1516,7 @@ function verifyGoogleIdToken_(idToken) {
   }
   const email = String(info.email || '').trim().toLowerCase();
   if (!isAllowedStockEmail_(email)) {
-    throw new Error('Please enter a valid Google account email address.');
+    throw new Error('Please use your official @magicbusindia.org email ID.');
   }
   const expSec = Number(info.exp || 0);
   if (expSec && Date.now() >= expSec * 1000) {
@@ -1263,11 +1533,258 @@ function hasValidGasSharedSecret_(providedSecret) {
 
 function isAllowedStockEmail_(email) {
   const clean = String(email || '').trim().toLowerCase();
-  return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(clean);
+  return /^[a-z0-9._%+-]+@magicbusindia\.org$/i.test(clean);
+}
+
+const AUTH_MESSAGES_ = {
+  INVALID_DOMAIN: 'Please use your official @magicbusindia.org email ID.',
+  NOT_AUTHORIZED: 'Your email ID is not authorized to access the Magic Bus Stock Management System. Please contact the Administrator.',
+  INACTIVE: 'Your account is currently inactive. Please contact the Administrator.',
+  LOCATION_REQUIRED: 'A valid assigned Location is required for every active user.',
+  LOCATION_DENIED: 'Access denied. Your account is restricted to its assigned Location.',
+  FORBIDDEN: 'Access denied. Your role or permission level does not allow this action.',
+};
+
+const VALID_MODULE_KEYS_ = [
+  'dashboard', 'masters', 'opening', 'inwards', 'outwards', 'transfers',
+  'reports', 'documents', 'users', 'settings', 'audit', 'backups',
+];
+
+function normalizeRole_(role) {
+  const clean = String(role || '').trim().toLowerCase();
+  if (clean === 'admin' || clean === 'administrator') return 'Admin';
+  if (clean === 'store manager' || clean === 'stock manager' || clean === 'approver') return 'Store Manager';
+  if (clean === 'store officer') return 'Store Officer';
+  return 'Viewer';
+}
+
+function normalizePermission_(permission, role) {
+  const clean = String(permission || '').trim().toLowerCase();
+  if (clean === 'full access') return 'Full Access';
+  if (clean === 'read only') return 'Read Only';
+  if (clean === 'custom') return 'Custom';
+  return normalizeRole_(role) === 'Viewer' ? 'Read Only' : 'Full Access';
+}
+
+function parseRemarksAndModules_(rawRemarks) {
+  const text = String(rawRemarks || '');
+  const m = text.match(/\s*\[MODULES:([^\]]*)\]\s*/i);
+  if (!m) return { remarks: text.trim(), customModules: [] };
+  const mods = [];
+  m[1].split(',').forEach(function (part) {
+    const clean = part.trim().toLowerCase();
+    if (VALID_MODULE_KEYS_.indexOf(clean) !== -1 && mods.indexOf(clean) === -1) {
+      mods.push(clean);
+    }
+  });
+  return {
+    remarks: text.replace(/\s*\[MODULES:([^\]]*)\]\s*/gi, ' ').replace(/\s+/g, ' ').trim(),
+    customModules: mods,
+  };
+}
+
+function encodeRemarksWithModules_(remarks, permission, customModules) {
+  const cleanRemarks = String(remarks || '').replace(/\s*\[MODULES:([^\]]*)\]\s*/gi, ' ').trim();
+  if (permission !== 'Custom') return cleanRemarks;
+  const mods = [];
+  (customModules || []).forEach(function (k) {
+    const clean = String(k || '').trim().toLowerCase();
+    if (VALID_MODULE_KEYS_.indexOf(clean) !== -1 && mods.indexOf(clean) === -1) {
+      mods.push(clean);
+    }
+  });
+  if (!mods.length) return cleanRemarks;
+  const tag = '[MODULES:' + mods.join(',') + ']';
+  return cleanRemarks ? cleanRemarks + ' ' + tag : tag;
+}
+
+function isGlobalLocationAccess_(user) {
+  if (!user) return false;
+  const role = normalizeRole_(user.role);
+  const perm = normalizePermission_(user.permission, user.role);
+  const loc = String(user.location || '').trim().toLowerCase();
+  return (
+    role === 'Admin' &&
+    perm === 'Full Access' &&
+    (!loc || loc === STOCK_CONFIG.ALL_LOCATIONS.toLowerCase() || loc === 'all')
+  );
+}
+
+function getAllowedModulesForUser_(user) {
+  const role = normalizeRole_(user && user.role);
+  const perm = normalizePermission_(user && user.permission, role);
+  if (perm === 'Custom' && Array.isArray(user.customModules)) {
+    return user.customModules.filter(function (m) {
+      return VALID_MODULE_KEYS_.indexOf(m) !== -1;
+    });
+  }
+  if (role === 'Admin') {
+    if (perm === 'Read Only') {
+      return ['dashboard', 'masters', 'opening', 'inwards', 'outwards', 'transfers', 'reports', 'documents', 'audit'];
+    }
+    return VALID_MODULE_KEYS_.slice();
+  }
+  if (role === 'Store Manager') {
+    return ['dashboard', 'masters', 'opening', 'inwards', 'outwards', 'transfers', 'reports', 'documents', 'audit'];
+  }
+  if (role === 'Store Officer') {
+    return ['dashboard', 'opening', 'inwards', 'outwards', 'transfers', 'reports', 'documents'];
+  }
+  return ['dashboard', 'reports', 'documents'];
+}
+
+function isReadOnlyUser_(user) {
+  if (!user) return true;
+  if (normalizeRole_(user.role) === 'Viewer') return true;
+  return normalizePermission_(user.permission, user.role) === 'Read Only';
+}
+
+function requireModulePermission_(user, moduleKey, mode) {
+  if (!user) {
+    throw new Error('Authentication required. Direct public access to Magic Bus Stock Management System is disabled.');
+  }
+  if (mode === 'write' && isReadOnlyUser_(user)) {
+    throw new Error(AUTH_MESSAGES_.FORBIDDEN);
+  }
+  const allowed = getAllowedModulesForUser_(user);
+  if (allowed.indexOf(moduleKey) === -1) {
+    throw new Error(AUTH_MESSAGES_.FORBIDDEN);
+  }
+}
+
+function requireUserManagementPermission_(user) {
+  if (!user) {
+    throw new Error('Authentication required. Direct public access to Magic Bus Stock Management System is disabled.');
+  }
+  if (isReadOnlyUser_(user)) {
+    throw new Error(AUTH_MESSAGES_.FORBIDDEN);
+  }
+  const role = normalizeRole_(user.role);
+  const perm = normalizePermission_(user.permission, user.role);
+  if (role === 'Admin' && perm === 'Full Access') return;
+  if (perm === 'Custom' && (user.customModules || []).indexOf('users') !== -1) return;
+  throw new Error(AUTH_MESSAGES_.FORBIDDEN);
+}
+
+function isRecordVisibleForUserLocation_(user, recordLocationId, recordLocationName, locationsDir) {
+  if (isGlobalLocationAccess_(user)) return true;
+  const assignedRaw = String((user && user.location) || '').trim().toLowerCase();
+  if (!assignedRaw) return false;
+  if (assignedRaw === STOCK_CONFIG.ALL_LOCATIONS.toLowerCase() || assignedRaw === 'all') {
+    return normalizeRole_(user.role) === 'Admin' && normalizePermission_(user.permission, user.role) === 'Full Access';
+  }
+  const tokens = assignedRaw.split(',').map(function (s) { return s.trim(); }).filter(Boolean);
+  const idClean = String(recordLocationId || '').trim().toLowerCase();
+  const nameClean = String(recordLocationName || '').trim().toLowerCase();
+  const candidates = [];
+  if (idClean) candidates.push(idClean);
+  if (nameClean && candidates.indexOf(nameClean) === -1) candidates.push(nameClean);
+  if (locationsDir && locationsDir.length) {
+    locationsDir.forEach(function (loc) {
+      const lid = String(loc.locationId || '').trim().toLowerCase();
+      const lname = String(loc.locationName || '').trim().toLowerCase();
+      const lcode = String(loc.locationCode || '').trim().toLowerCase();
+      if ((idClean && (idClean === lid || idClean === lcode)) || (nameClean && (nameClean === lname || nameClean === lcode))) {
+        if (lid && candidates.indexOf(lid) === -1) candidates.push(lid);
+        if (lname && candidates.indexOf(lname) === -1) candidates.push(lname);
+        if (lcode && candidates.indexOf(lcode) === -1) candidates.push(lcode);
+      }
+    });
+  }
+  return tokens.some(function (tok) { return candidates.indexOf(tok) !== -1; });
+}
+
+function assertQueryLocationAllowed_(user, requestedLocationId, ss) {
+  if (isGlobalLocationAccess_(user)) return;
+  const req = String(requestedLocationId || '').trim();
+  if (!req || req.toLowerCase() === 'all' || req.toLowerCase() === STOCK_CONFIG.ALL_LOCATIONS.toLowerCase()) return;
+  const locs = readLocations_(ss);
+  if (!isRecordVisibleForUserLocation_(user, req, req, locs)) {
+    throw new Error(AUTH_MESSAGES_.LOCATION_DENIED);
+  }
+}
+
+function assertPayloadLocationAllowed_(user, locationId, locationName, ss) {
+  if (isGlobalLocationAccess_(user)) return;
+  const idVal = String(locationId || '').trim();
+  const nameVal = String(locationName || '').trim();
+  if (!idVal && !nameVal) {
+    throw new Error(AUTH_MESSAGES_.LOCATION_DENIED);
+  }
+  const locs = readLocations_(ss);
+  if (!isRecordVisibleForUserLocation_(user, idVal, nameVal, locs)) {
+    throw new Error(AUTH_MESSAGES_.LOCATION_DENIED);
+  }
+}
+
+function enforceQueryLocation_(user, filter) {
+  const out = Object.assign({}, filter || {});
+  if (!isGlobalLocationAccess_(user)) {
+    if (!out.locationId) {
+      out.locationId = user.location;
+    }
+  }
+  return out;
+}
+
+function scopeDatabasePayloadForUser_(db, user) {
+  if (!db || isGlobalLocationAccess_(user)) return db;
+  const locs = db.locations || [];
+  const openingStock = (db.openingStock || []).filter(function (o) {
+    return isRecordVisibleForUserLocation_(user, o.locationId, o.locationName, locs);
+  });
+  const inwardsStock = (db.inwardsStock || []).filter(function (i) {
+    return isRecordVisibleForUserLocation_(user, i.locationId, i.receivingLocation, locs);
+  });
+  const outwardsStock = (db.outwardsStock || []).filter(function (o) {
+    return isRecordVisibleForUserLocation_(user, o.locationId, o.locationName, locs);
+  });
+  const interProjectTransfers = (db.interProjectTransfers || []).filter(function (t) {
+    return (
+      isRecordVisibleForUserLocation_(user, t.sourceLocationId, t.sourceLocationName, locs) ||
+      isRecordVisibleForUserLocation_(user, t.destinationLocationId, t.destinationLocationName, locs)
+    );
+  });
+  const canSeeUsers = (normalizeRole_(user.role) === 'Admin' && normalizePermission_(user.permission, user.role) === 'Full Access') ||
+    (normalizePermission_(user.permission, user.role) === 'Custom' && (user.customModules || []).indexOf('users') !== -1);
+  return Object.assign({}, db, {
+    openingStock: openingStock,
+    inwardsStock: inwardsStock,
+    outwardsStock: outwardsStock,
+    interProjectTransfers: interProjectTransfers,
+    users: canSeeUsers ? db.users : (db.users || []).filter(function (u) { return u.userId === user.userId; }),
+  });
+}
+
+function revokeUserSessionsGas_(userId) {
+  const cleanId = String(userId || '').trim();
+  if (!cleanId) return;
+  const nowStr = String(Date.now());
+  try {
+    CacheService.getScriptCache().put('REVOKED_BEFORE_' + cleanId, nowStr, STOCK_CONFIG.SESSION_TTL_SECONDS);
+  } catch (e) {}
+  try {
+    PropertiesService.getScriptProperties().setProperty('REVOKED_BEFORE_' + cleanId, nowStr);
+  } catch (e) {}
+}
+
+function getSessionRevokedBefore_(userId) {
+  const cleanId = String(userId || '').trim();
+  if (!cleanId) return 0;
+  let val = '';
+  try {
+    val = CacheService.getScriptCache().get('REVOKED_BEFORE_' + cleanId) || '';
+  } catch (e) {}
+  if (!val) {
+    try {
+      val = PropertiesService.getScriptProperties().getProperty('REVOKED_BEFORE_' + cleanId) || '';
+    } catch (e) {}
+  }
+  const num = Number(val || 0);
+  return isNaN(num) ? 0 : num;
 }
 
 function handleLogin_(ss, payload) {
-  const validRoles = ['Administrator', 'Stock Manager', 'Approver', 'Viewer'];
   const hasServerSecret = hasValidGasSharedSecret_(payload && payload.sharedSecret);
 
   if (!hasServerSecret && !isDirectBrowserLoginAllowed_()) {
@@ -1284,30 +1801,32 @@ function handleLogin_(ss, payload) {
       const verified = verifyGoogleIdToken_(payload && payload.idToken);
       emailLower = verified.email;
     } catch (tokenErr) {
+      const msg = tokenErr && tokenErr.message ? String(tokenErr.message) : 'Google ID token verification failed.';
+      const isDomainErr = msg.toLowerCase().indexOf('magicbusindia.org') !== -1;
       return {
         ok: false,
-        code: 'INVALID_ID_TOKEN',
-        error: tokenErr && tokenErr.message ? String(tokenErr.message) : 'Google ID token verification failed.',
+        code: isDomainErr ? 'DOMAIN_NOT_ALLOWED' : 'INVALID_ID_TOKEN',
+        error: isDomainErr ? AUTH_MESSAGES_.INVALID_DOMAIN : msg,
       };
     }
   }
 
   if (!emailLower) {
-    return { ok: false, code: 'EMAIL_REQUIRED', error: 'Email is required.' };
+    return { ok: false, code: 'EMAIL_REQUIRED', error: AUTH_MESSAGES_.INVALID_DOMAIN };
   }
   if (!isAllowedStockEmail_(emailLower)) {
     appendAudit_(
       ss,
       { userId: 'UNKNOWN', userName: emailLower },
-      'LOGIN_DENIED_INVALID_EMAIL',
+      'LOGIN_DENIED_DOMAIN',
       'Security',
       emailLower,
-      'Blocked sign-in attempt with invalid email format'
+      'Blocked sign-in attempt from unauthorized email domain'
     );
     return {
       ok: false,
-      code: 'INVALID_EMAIL',
-      error: 'Please enter a valid email address.',
+      code: 'DOMAIN_NOT_ALLOWED',
+      error: AUTH_MESSAGES_.INVALID_DOMAIN,
     };
   }
 
@@ -1324,12 +1843,12 @@ function handleLogin_(ss, payload) {
       'LOGIN_DENIED_UNREGISTERED',
       'Security',
       emailLower,
-      'Blocked sign-in attempt: email is not registered in User Access'
+      'Blocked sign-in attempt: email is not registered in User Permissions'
     );
     return {
       ok: false,
       code: 'USER_NOT_REGISTERED',
-      error: 'Access denied. "' + emailLower + '" is not registered in User Access. Contact an Administrator.',
+      error: AUTH_MESSAGES_.NOT_AUTHORIZED,
     };
   }
 
@@ -1345,18 +1864,38 @@ function handleLogin_(ss, payload) {
     return {
       ok: false,
       code: 'ACCOUNT_INACTIVE',
-      error: 'User account "' + matched.email + '" is Inactive. Contact an Administrator.',
+      error: AUTH_MESSAGES_.INACTIVE,
     };
   }
 
-  const safeRole = validRoles.indexOf(matched.role) !== -1 ? matched.role : 'Viewer';
+  const safeRole = normalizeRole_(matched.role);
+  const safePerm = normalizePermission_(matched.permission, safeRole);
+  const assignedLoc = String(matched.location || '').trim() ||
+    (safeRole === 'Admin' && safePerm === 'Full Access' ? STOCK_CONFIG.ALL_LOCATIONS : '');
+
+  if (!assignedLoc) {
+    appendAudit_(
+      ss,
+      { userId: matched.userId, userName: matched.userName },
+      'LOGIN_DENIED_NO_LOCATION',
+      'UserAccount',
+      matched.userId,
+      'Blocked sign-in attempt: active user has no assigned Location'
+    );
+    return {
+      ok: false,
+      code: 'LOCATION_REQUIRED',
+      error: AUTH_MESSAGES_.LOCATION_REQUIRED,
+    };
+  }
+
   const now = new Date().toISOString();
-  const sh = ss.getSheetByName(STOCK_CONFIG.SHEETS.USERS);
-  if (sh && sh.getLastRow() > 1) {
-    const rows = getSheetObjects_(ss, STOCK_CONFIG.SHEETS.USERS, SHEET_HEADERS['User Access']);
-    for (let i = 0; i < rows.length; i++) {
-      if (String(rows[i].userId) === String(matched.userId)) {
-        patchRowByHeaders_(sh, rows[i]._rowNumber, SHEET_HEADERS['User Access'], {
+  const legacySh = ss.getSheetByName(STOCK_CONFIG.SHEETS.USERS);
+  if (legacySh && legacySh.getLastRow() > 1) {
+    const legacyRows = getSheetObjects_(ss, STOCK_CONFIG.SHEETS.USERS, SHEET_HEADERS['User Access']);
+    for (let i = 0; i < legacyRows.length; i++) {
+      if (String(legacyRows[i].userId) === String(matched.userId)) {
+        patchRowByHeaders_(legacySh, legacyRows[i]._rowNumber, SHEET_HEADERS['User Access'], {
           'Last Login Time': now,
         });
         break;
@@ -1367,28 +1906,32 @@ function handleLogin_(ss, payload) {
   const signedInUser = {
     userId: matched.userId,
     userName: matched.userName,
-    email: matched.email,
+    email: emailLower,
     role: safeRole,
     department: matched.department || '',
+    location: assignedLoc,
+    permission: safePerm,
+    customModules: matched.customModules || [],
     activeStatus: 'Active',
     lastLoginTime: now,
   };
 
   const ttlSeconds = STOCK_CONFIG.SESSION_TTL_SECONDS;
-  const expiresAt = Date.now() + ttlSeconds * 1000;
+  const issuedAt = Date.now();
+  const expiresAt = issuedAt + ttlSeconds * 1000;
   const token = Utilities.getUuid() + '-' + Utilities.getUuid();
   CacheService.getScriptCache().put(
     'SESSION_' + token,
     JSON.stringify({
       userId: signedInUser.userId,
       email: signedInUser.email,
-      issuedAt: Date.now(),
+      issuedAt: issuedAt,
       expiresAt: expiresAt,
     }),
     ttlSeconds
   );
 
-  appendAudit_(ss, signedInUser, 'USER_LOGIN', 'UserAccount', matched.userId, 'Logged in (' + safeRole + ')');
+  appendAudit_(ss, signedInUser, 'USER_LOGIN', 'UserAccount', matched.userId, 'Logged in (' + safeRole + ' / ' + assignedLoc + ')');
   return {
     ok: true,
     session: {
@@ -1409,8 +1952,6 @@ function handleLogout_(token) {
 }
 
 function authenticateToken_(ss, token, operator, sharedSecret) {
-  const validRoles = ['Administrator', 'Stock Manager', 'Approver', 'Viewer'];
-
   // 1. Server-to-server authenticated calls from the Node/Express Stock server (verified via sharedSecret)
   if (hasValidGasSharedSecret_(sharedSecret)) {
     const users = readUsers_(ss);
@@ -1420,14 +1961,22 @@ function authenticateToken_(ss, token, operator, sharedSecret) {
       : null;
     if (matched) {
       if (String(matched.activeStatus || 'Active').toLowerCase() !== 'active') {
-        throw new Error('User account is Inactive.');
+        throw new Error(AUTH_MESSAGES_.INACTIVE);
       }
+      if (!isAllowedStockEmail_(matched.email)) {
+        throw new Error(AUTH_MESSAGES_.INVALID_DOMAIN);
+      }
+      const mRole = normalizeRole_(matched.role);
+      const mPerm = normalizePermission_(matched.permission, mRole);
       return {
         userId: matched.userId,
         userName: matched.userName,
         email: matched.email,
-        role: validRoles.indexOf(matched.role) !== -1 ? matched.role : 'Viewer',
+        role: mRole,
         department: matched.department || '',
+        location: matched.location || (mRole === 'Admin' && mPerm === 'Full Access' ? STOCK_CONFIG.ALL_LOCATIONS : ''),
+        permission: mPerm,
+        customModules: matched.customModules || [],
         activeStatus: 'Active',
       };
     }
@@ -1437,29 +1986,41 @@ function authenticateToken_(ss, token, operator, sharedSecret) {
       : null;
     if (matchedByEmail) {
       if (String(matchedByEmail.activeStatus || 'Active').toLowerCase() !== 'active') {
-        throw new Error('User account is Inactive.');
+        throw new Error(AUTH_MESSAGES_.INACTIVE);
       }
+      if (!isAllowedStockEmail_(matchedByEmail.email)) {
+        throw new Error(AUTH_MESSAGES_.INVALID_DOMAIN);
+      }
+      const eRole = normalizeRole_(matchedByEmail.role);
+      const ePerm = normalizePermission_(matchedByEmail.permission, eRole);
       return {
         userId: matchedByEmail.userId,
         userName: matchedByEmail.userName,
         email: matchedByEmail.email,
-        role: validRoles.indexOf(matchedByEmail.role) !== -1 ? matchedByEmail.role : 'Viewer',
+        role: eRole,
         department: matchedByEmail.department || '',
+        location: matchedByEmail.location || (eRole === 'Admin' && ePerm === 'Full Access' ? STOCK_CONFIG.ALL_LOCATIONS : ''),
+        permission: ePerm,
+        customModules: matchedByEmail.customModules || [],
         activeStatus: 'Active',
       };
     }
-    const role = validRoles.indexOf(opObj.role) !== -1 ? opObj.role : 'Viewer';
+    const role = normalizeRole_(opObj.role);
+    const perm = normalizePermission_(opObj.permission, role);
     return {
       userId: opObj.userId ? String(opObj.userId) : 'SYSTEM-PROXY',
       userName: opObj.userName ? String(opObj.userName) : 'Magic Bus Staff',
       email: opObj.email ? String(opObj.email) : '',
       role: role,
       department: opObj.department ? String(opObj.department) : '',
+      location: opObj.location ? String(opObj.location) : (role === 'Admin' && perm === 'Full Access' ? STOCK_CONFIG.ALL_LOCATIONS : ''),
+      permission: perm,
+      customModules: opObj.customModules || [],
       activeStatus: 'Active',
     };
   }
 
-  // 2. Active server-issued CacheService session token (never honors client operator.role override)
+  // 2. Active server-issued CacheService session token (never honors client operator.role/location override)
   const cleanToken = String(token || '').trim();
   if (cleanToken) {
     const cache = CacheService.getScriptCache();
@@ -1476,28 +2037,44 @@ function authenticateToken_(ss, token, operator, sharedSecret) {
         cache.remove('SESSION_' + cleanToken);
         throw new Error('Session expired. Please sign in again.');
       }
+      const revokedBefore = getSessionRevokedBefore_(parsed.userId);
+      if (revokedBefore && Number(parsed.issuedAt || 0) <= revokedBefore) {
+        cache.remove('SESSION_' + cleanToken);
+        throw new Error('Your session has been revoked. Please sign in again.');
+      }
       const users = readUsers_(ss);
       const liveUser = users.find(function (u) {
         return String(u.userId) === String(parsed.userId);
       });
       if (!liveUser) {
         cache.remove('SESSION_' + cleanToken);
-        throw new Error('User access record no longer exists. Please contact an Administrator.');
+        throw new Error(AUTH_MESSAGES_.NOT_AUTHORIZED);
       }
       if (!isAllowedStockEmail_(liveUser.email)) {
         cache.remove('SESSION_' + cleanToken);
-        throw new Error('Access denied. Account email is not authorised.');
+        throw new Error(AUTH_MESSAGES_.INVALID_DOMAIN);
       }
       if (String(liveUser.activeStatus || 'Active').toLowerCase() !== 'active') {
         cache.remove('SESSION_' + cleanToken);
-        throw new Error('User account is Inactive.');
+        throw new Error(AUTH_MESSAGES_.INACTIVE);
+      }
+      const liveRole = normalizeRole_(liveUser.role);
+      const livePerm = normalizePermission_(liveUser.permission, liveRole);
+      const liveLoc = String(liveUser.location || '').trim() ||
+        (liveRole === 'Admin' && livePerm === 'Full Access' ? STOCK_CONFIG.ALL_LOCATIONS : '');
+      if (!liveLoc) {
+        cache.remove('SESSION_' + cleanToken);
+        throw new Error(AUTH_MESSAGES_.LOCATION_REQUIRED);
       }
       return {
         userId: liveUser.userId,
         userName: liveUser.userName,
-        email: liveUser.email,
-        role: validRoles.indexOf(liveUser.role) !== -1 ? liveUser.role : 'Viewer',
+        email: String(liveUser.email).trim().toLowerCase(),
+        role: liveRole,
         department: liveUser.department || '',
+        location: liveLoc,
+        permission: livePerm,
+        customModules: liveUser.customModules || [],
         activeStatus: 'Active',
       };
     }
@@ -1510,9 +2087,11 @@ function requireRole_(user, allowedRoles) {
   if (!user) {
     throw new Error('Authentication required. Direct public access to Magic Bus Stock Management System is disabled.');
   }
-  if (user.role === 'Administrator') return;
-  if (allowedRoles && allowedRoles.length && allowedRoles.indexOf(user.role) === -1) {
-    throw new Error('Role "' + user.role + '" cannot perform this action. Required: ' + allowedRoles.join(' or ') + '.');
+  const userNorm = normalizeRole_(user.role);
+  if (userNorm === 'Admin') return;
+  const normAllowed = (allowedRoles || []).map(normalizeRole_);
+  if (normAllowed.length && normAllowed.indexOf(userNorm) === -1) {
+    throw new Error('Role "' + userNorm + '" cannot perform this action. Required: ' + normAllowed.join(' or ') + '.');
   }
 }
 
@@ -2465,15 +3044,40 @@ function readDocuments_(ss) {
 }
 
 function readUsers_(ss) {
-  return getSheetObjects_(ss, STOCK_CONFIG.SHEETS.USERS, SHEET_HEADERS['User Access']).map(function (o) {
+  const permSh = ensureUserPermissionsSheet_(ss);
+  if (!permSh || permSh.getLastRow() <= 1) return [];
+  const lastLoginByUserId = {};
+  const legacySh = ss.getSheetByName(STOCK_CONFIG.SHEETS.USERS);
+  if (legacySh && legacySh.getLastRow() > 1) {
+    getSheetObjects_(ss, STOCK_CONFIG.SHEETS.USERS, SHEET_HEADERS['User Access']).forEach(function (lo) {
+      const uid = String(pickField_(lo, ['User ID']) || '');
+      if (uid) lastLoginByUserId[uid] = String(pickField_(lo, ['Last Login Time']) || '');
+    });
+  }
+  return getSheetObjects_(ss, STOCK_CONFIG.SHEETS.USER_PERMISSIONS, SHEET_HEADERS['User Permissions']).map(function (o) {
+    const userId = String(pickField_(o, ['User ID']) || '');
+    const email = String(pickField_(o, ['Email ID', 'Email']) || '').trim().toLowerCase();
+    const role = normalizeRole_(pickField_(o, ['Role']));
+    const permission = normalizePermission_(pickField_(o, ['Permission']), role);
+    const parsedRemarks = parseRemarksAndModules_(pickField_(o, ['Remarks']));
+    const addedDateVal = pickField_(o, ['Added Date']);
+    const modDateVal = pickField_(o, ['Modified Date']);
     return {
-      userId: String(pickField_(o, ['User ID'])),
-      userName: String(pickField_(o, ['User Name'])),
-      email: String(pickField_(o, ['Email'])),
-      role: String(pickField_(o, ['Role'])),
-      department: String(pickField_(o, ['Department']) || ''),
-      activeStatus: String(pickField_(o, ['Active Status']) || 'Active'),
-      lastLoginTime: String(pickField_(o, ['Last Login Time']) || ''),
+      userId: userId,
+      userName: String(pickField_(o, ['Employee Name', 'User Name']) || ''),
+      email: email,
+      location: String(pickField_(o, ['Location']) || '').trim(),
+      role: role,
+      permission: permission,
+      customModules: parsedRemarks.customModules,
+      department: '',
+      activeStatus: String(pickField_(o, ['Status', 'Active Status']) || 'Active'),
+      lastLoginTime: lastLoginByUserId[userId] || '',
+      addedDate: addedDateVal instanceof Date ? addedDateVal.toISOString() : String(addedDateVal || ''),
+      addedBy: String(pickField_(o, ['Added By']) || ''),
+      modifiedDate: modDateVal instanceof Date ? modDateVal.toISOString() : String(modDateVal || ''),
+      modifiedBy: String(pickField_(o, ['Modified By']) || ''),
+      remarks: parsedRemarks.remarks,
     };
   }).filter(function (u) { return Boolean(u.userId || u.email); });
 }
@@ -5642,70 +6246,246 @@ function callGeminiPdfExtraction_(apiKey, base64Pdf, kind) {
 
 function createUser_(ss, data, actor) {
   if (!data || !String(data.email || '').trim() || !String(data.userName || '').trim()) {
-    throw new Error('User Name and Email are required.');
+    throw new Error('Employee Name and Official Email ID are required.');
+  }
+  const emailLower = String(data.email).trim().toLowerCase();
+  if (!isAllowedStockEmail_(emailLower)) {
+    throw new Error(AUTH_MESSAGES_.INVALID_DOMAIN);
   }
   const existing = readUsers_(ss);
-  const emailLower = String(data.email).trim().toLowerCase();
-  if (existing.some(function (u) { return u.email.toLowerCase() === emailLower; })) {
-    throw new Error('User with email ' + data.email + ' already exists.');
+  if (existing.some(function (u) { return String(u.email || '').trim().toLowerCase() === emailLower; })) {
+    throw new Error('A user with email "' + emailLower + '" already exists.');
   }
+  const role = normalizeRole_(data.role || 'Viewer');
+  const permission = normalizePermission_(data.permission, role);
+  const status = String(data.activeStatus || data.status || 'Active').toLowerCase() === 'inactive' ? 'Inactive' : 'Active';
+  const rawLoc = String(data.location || '').trim();
+  const location = rawLoc || (role === 'Admin' && permission === 'Full Access' ? STOCK_CONFIG.ALL_LOCATIONS : '');
+  if (status === 'Active' && !location) {
+    throw new Error(AUTH_MESSAGES_.LOCATION_REQUIRED);
+  }
+  const customModules = Array.isArray(data.customModules) ? data.customModules : [];
+  const encodedRemarks = encodeRemarksWithModules_(data.remarks || '', permission, customModules);
+  const now = new Date().toISOString();
+  const actorEmail = (actor && actor.email) || (actor && actor.userName) || 'Administrator';
   const userId = nextMasterId_('USR', existing.map(function (u) { return u.userId; }), 3);
+
+  const permSh = ensureUserPermissionsSheet_(ss);
+  appendRowByHeaders_(permSh, SHEET_HEADERS['User Permissions'], {
+    'User ID': userId,
+    'Employee Name': String(data.userName).trim(),
+    'Email ID': emailLower,
+    'Location': location,
+    'Role': role,
+    'Permission': permission,
+    'Status': status,
+    'Added Date': now,
+    'Added By': actorEmail,
+    'Modified Date': now,
+    'Modified By': actorEmail,
+    'Remarks': encodedRemarks,
+  });
+
+  const legacySh = ss.getSheetByName(STOCK_CONFIG.SHEETS.USERS);
+  if (legacySh) {
+    appendRowByHeaders_(legacySh, SHEET_HEADERS['User Access'], {
+      'User ID': userId,
+      'User Name': String(data.userName).trim(),
+      'Email': emailLower,
+      'Role': role,
+      'Department': data.department || '',
+      'Active Status': status,
+      'Last Login Time': '',
+    });
+  }
+
+  const parsedRem = parseRemarksAndModules_(encodedRemarks);
   const newUser = {
     userId: userId,
     userName: String(data.userName).trim(),
-    email: String(data.email).trim(),
-    role: data.role || 'Viewer',
+    email: emailLower,
+    location: location,
+    role: role,
+    permission: permission,
+    customModules: parsedRem.customModules,
     department: data.department || '',
-    activeStatus: data.activeStatus || 'Active',
+    activeStatus: status,
+    addedDate: now,
+    addedBy: actorEmail,
+    modifiedDate: now,
+    modifiedBy: actorEmail,
+    remarks: parsedRem.remarks,
     lastLoginTime: '',
   };
-  appendRowByHeaders_(ss.getSheetByName(STOCK_CONFIG.SHEETS.USERS), SHEET_HEADERS['User Access'], {
-    'User ID': newUser.userId,
-    'User Name': newUser.userName,
-    'Email': newUser.email,
-    'Role': newUser.role,
-    'Department': newUser.department,
-    'Active Status': newUser.activeStatus,
-    'Last Login Time': '',
-  });
-  appendAudit_(ss, actor, 'CREATE_USER', 'UserAccount', userId, 'Created user ' + newUser.userName + ' (' + newUser.role + ')');
+  appendAudit_(ss, actor, 'CREATE_USER', 'UserPermissions', userId, 'Created user ' + newUser.userName + ' (' + role + ' / ' + permission + ' / ' + location + ')');
   return newUser;
 }
 
 function updateUser_(ss, userId, data, actor) {
   data = data || {};
-  const sh = ss.getSheetByName(STOCK_CONFIG.SHEETS.USERS);
+  const permSh = ensureUserPermissionsSheet_(ss);
   const users = readUsers_(ss);
-  const objs = getSheetObjects_(ss, STOCK_CONFIG.SHEETS.USERS, SHEET_HEADERS['User Access']);
+  const objs = getSheetObjects_(ss, STOCK_CONFIG.SHEETS.USER_PERMISSIONS, SHEET_HEADERS['User Permissions']);
   for (let i = 0; i < objs.length; i++) {
     if (String(pickField_(objs[i], ['User ID'])) === String(userId)) {
       const existing = users.find(function (u) { return String(u.userId) === String(userId); });
       if (!existing) continue;
-      const patch = {};
-      if (data.userName !== undefined) patch['User Name'] = String(data.userName).trim();
+
+      const nextName = data.userName !== undefined ? String(data.userName).trim() : existing.userName;
+      if (!nextName) throw new Error('Employee Name cannot be empty.');
+
+      let nextEmail = existing.email;
       if (data.email !== undefined) {
-        const nextEmail = String(data.email).trim();
-        const emailLower = nextEmail.toLowerCase();
-        if (!emailLower) throw new Error('Email cannot be empty.');
+        nextEmail = String(data.email).trim().toLowerCase();
+        if (!isAllowedStockEmail_(nextEmail)) {
+          throw new Error(AUTH_MESSAGES_.INVALID_DOMAIN);
+        }
         const dupEmail = users.some(function (u) {
-          return String(u.userId) !== String(userId) && u.email.trim().toLowerCase() === emailLower;
+          return String(u.userId) !== String(userId) && String(u.email || '').trim().toLowerCase() === nextEmail;
         });
-        if (dupEmail) throw new Error('User with email ' + nextEmail + ' already exists.');
-        patch['Email'] = nextEmail;
+        if (dupEmail) throw new Error('A user with email "' + nextEmail + '" already exists.');
       }
-      if (data.role !== undefined) patch['Role'] = data.role;
-      if (data.department !== undefined) patch['Department'] = data.department;
-      if (data.activeStatus !== undefined) patch['Active Status'] = data.activeStatus;
-      patchRowByHeaders_(sh, objs[i]._rowNumber, SHEET_HEADERS['User Access'], patch);
-      appendAudit_(ss, actor, 'UPDATE_USER', 'UserAccount', userId, 'Updated user ' + (patch['Role'] || existing.role) + ' / ' + (patch['Active Status'] || existing.activeStatus));
+
+      const nextRole = data.role !== undefined ? normalizeRole_(data.role) : normalizeRole_(existing.role);
+      const nextPermission = data.permission !== undefined ? normalizePermission_(data.permission, nextRole) : normalizePermission_(existing.permission, nextRole);
+      const nextStatus = data.activeStatus !== undefined || data.status !== undefined
+        ? (String(data.activeStatus !== undefined ? data.activeStatus : data.status).toLowerCase() === 'inactive' ? 'Inactive' : 'Active')
+        : existing.activeStatus;
+
+      // Prevent deactivating or demoting the last active Admin
+      if (normalizeRole_(existing.role) === 'Admin' && (nextRole !== 'Admin' || nextStatus === 'Inactive')) {
+        const otherActiveAdmins = users.filter(function (u) {
+          return String(u.userId) !== String(userId) && normalizeRole_(u.role) === 'Admin' && String(u.activeStatus || 'Active').toLowerCase() === 'active';
+        });
+        if (!otherActiveAdmins.length) {
+          throw new Error('At least one active Admin must remain in the system.');
+        }
+      }
+
+      const nextLocation = data.location !== undefined ? String(data.location).trim() : existing.location;
+      if (nextStatus === 'Active' && !nextLocation) {
+        throw new Error(AUTH_MESSAGES_.LOCATION_REQUIRED);
+      }
+
+      const nextCustomModules = data.customModules !== undefined
+        ? (Array.isArray(data.customModules) ? data.customModules : [])
+        : (existing.customModules || []);
+      const nextRawRemarks = data.remarks !== undefined ? data.remarks : existing.remarks;
+      const encodedRemarks = encodeRemarksWithModules_(nextRawRemarks, nextPermission, nextCustomModules);
+      const now = new Date().toISOString();
+      const actorEmail = (actor && actor.email) || (actor && actor.userName) || 'Administrator';
+
+      patchRowByHeaders_(permSh, objs[i]._rowNumber, SHEET_HEADERS['User Permissions'], {
+        'Employee Name': nextName,
+        'Email ID': nextEmail,
+        'Location': nextLocation,
+        'Role': nextRole,
+        'Permission': nextPermission,
+        'Status': nextStatus,
+        'Modified Date': now,
+        'Modified By': actorEmail,
+        'Remarks': encodedRemarks,
+      });
+
+      // Keep legacy User Access sheet aligned if row exists
+      const legacySh = ss.getSheetByName(STOCK_CONFIG.SHEETS.USERS);
+      if (legacySh && legacySh.getLastRow() > 1) {
+        const lObjs = getSheetObjects_(ss, STOCK_CONFIG.SHEETS.USERS, SHEET_HEADERS['User Access']);
+        for (let j = 0; j < lObjs.length; j++) {
+          if (String(pickField_(lObjs[j], ['User ID'])) === String(userId)) {
+            patchRowByHeaders_(legacySh, lObjs[j]._rowNumber, SHEET_HEADERS['User Access'], {
+              'User Name': nextName,
+              'Email': nextEmail,
+              'Role': nextRole,
+              'Active Status': nextStatus,
+            });
+            break;
+          }
+        }
+      }
+
+      // Immediately revoke active sessions whenever status, role, permission, location, or email changes
+      if (
+        nextStatus === 'Inactive' ||
+        nextRole !== normalizeRole_(existing.role) ||
+        nextPermission !== normalizePermission_(existing.permission, existing.role) ||
+        nextLocation !== existing.location ||
+        nextEmail !== existing.email
+      ) {
+        revokeUserSessionsGas_(userId);
+      }
+
+      appendAudit_(ss, actor, 'UPDATE_USER', 'UserPermissions', userId, 'Updated user ' + nextName + ' (' + nextRole + ' / ' + nextPermission + ' / ' + nextLocation + ' / ' + nextStatus + ')');
+      const parsedRem = parseRemarksAndModules_(encodedRemarks);
       return {
         userId: userId,
-        userName: patch['User Name'] !== undefined ? patch['User Name'] : existing.userName,
-        email: patch['Email'] !== undefined ? patch['Email'] : existing.email,
-        role: patch['Role'] !== undefined ? patch['Role'] : existing.role,
-        department: patch['Department'] !== undefined ? patch['Department'] : existing.department,
-        activeStatus: patch['Active Status'] !== undefined ? patch['Active Status'] : existing.activeStatus,
+        userName: nextName,
+        email: nextEmail,
+        location: nextLocation,
+        role: nextRole,
+        permission: nextPermission,
+        customModules: parsedRem.customModules,
+        department: existing.department || '',
+        activeStatus: nextStatus,
+        addedDate: existing.addedDate || '',
+        addedBy: existing.addedBy || '',
+        modifiedDate: now,
+        modifiedBy: actorEmail,
+        remarks: parsedRem.remarks,
       };
+    }
+  }
+  throw new Error('User not found.');
+}
+
+function deleteUser_(ss, userId, actor, hardDelete) {
+  const permSh = ensureUserPermissionsSheet_(ss);
+  const users = readUsers_(ss);
+  const existing = users.find(function (u) { return String(u.userId) === String(userId); });
+  if (!existing) throw new Error('User not found.');
+
+  if (normalizeRole_(existing.role) === 'Admin') {
+    const otherActiveAdmins = users.filter(function (u) {
+      return String(u.userId) !== String(userId) && normalizeRole_(u.role) === 'Admin' && String(u.activeStatus || 'Active').toLowerCase() === 'active';
+    });
+    if (!otherActiveAdmins.length) {
+      throw new Error('At least one active Admin must remain in the system.');
+    }
+  }
+
+  // Always revoke active sessions immediately
+  revokeUserSessionsGas_(userId);
+
+  const now = new Date().toISOString();
+  const actorEmail = (actor && actor.email) || (actor && actor.userName) || 'Administrator';
+  const objs = getSheetObjects_(ss, STOCK_CONFIG.SHEETS.USER_PERMISSIONS, SHEET_HEADERS['User Permissions']);
+  for (let i = 0; i < objs.length; i++) {
+    if (String(pickField_(objs[i], ['User ID'])) === String(userId)) {
+      if (hardDelete && typeof permSh.deleteRow === 'function') {
+        permSh.deleteRow(objs[i]._rowNumber);
+        resetRequestSheetCache_();
+        appendAudit_(ss, actor, 'DELETE_USER', 'UserPermissions', userId, 'Permanently deleted user ' + existing.email);
+        return { userId: userId, deleted: true, softDeleted: false };
+      }
+      const nextRemarks = ((existing.remarks || '') + ' [Deactivated/deleted by ' + actorEmail + ' on ' + now.slice(0, 10) + ']').trim();
+      patchRowByHeaders_(permSh, objs[i]._rowNumber, SHEET_HEADERS['User Permissions'], {
+        'Status': 'Inactive',
+        'Modified Date': now,
+        'Modified By': actorEmail,
+        'Remarks': encodeRemarksWithModules_(nextRemarks, existing.permission, existing.customModules),
+      });
+      const legacySh = ss.getSheetByName(STOCK_CONFIG.SHEETS.USERS);
+      if (legacySh && legacySh.getLastRow() > 1) {
+        const lObjs = getSheetObjects_(ss, STOCK_CONFIG.SHEETS.USERS, SHEET_HEADERS['User Access']);
+        for (let j = 0; j < lObjs.length; j++) {
+          if (String(pickField_(lObjs[j], ['User ID'])) === String(userId)) {
+            patchRowByHeaders_(legacySh, lObjs[j]._rowNumber, SHEET_HEADERS['User Access'], { 'Active Status': 'Inactive' });
+            break;
+          }
+        }
+      }
+      appendAudit_(ss, actor, 'SOFT_DELETE_USER', 'UserPermissions', userId, 'Deactivated/deleted user ' + existing.email);
+      return { userId: userId, deleted: true, softDeleted: true, activeStatus: 'Inactive' };
     }
   }
   throw new Error('User not found.');
@@ -5997,7 +6777,7 @@ function validateStockDatabase() {
   }, 0);
 
   const activeAdmins = readUsers_(ss).filter(function (u) {
-    return String(u.activeStatus || 'Active').toLowerCase() === 'active' && u.role === 'Administrator';
+    return String(u.activeStatus || 'Active').toLowerCase() === 'active' && normalizeRole_(u.role) === 'Admin';
   });
 
   const valid =
@@ -6028,7 +6808,7 @@ function validateStockDatabase() {
     duplicateIssuesTotal: duplicateIssuesTotal,
     activeAdminCount: activeAdmins.length,
     warnings: activeAdmins.length === 0
-      ? ['No Active Administrator row found in "User Access". Add at least one active Administrator email before deploying.']
+      ? ['No Active Admin row found in "User Permissions". Add at least one active @magicbusindia.org Admin email before deploying.']
       : [],
   };
 }

@@ -2,7 +2,25 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import type { NextFunction, Request, Response } from 'express';
-import type { StockDatabase, UserAccount, UserRole } from '../src/types/inventory';
+import type {
+  PermissionModuleKey,
+  StockDatabase,
+  UserAccount,
+  UserPermissionLevel,
+  UserRole,
+} from '../src/types/inventory';
+import {
+  ALL_LOCATIONS_VALUE,
+  AUTH_ERROR_MESSAGES,
+  ALLOWED_EMAIL_DOMAIN,
+  canUserAccessModule,
+  canUserManageUsers,
+  isGlobalLocationAccess,
+  isOfficialMagicBusEmail,
+  isReadOnlyUser,
+  normalizePermissionLevel,
+  normalizeUserRole,
+} from '../src/utils/userPermissions.ts';
 
 export const SESSION_COOKIE_NAME = 'mb_stock_session';
 export const STANDARD_SESSION_TTL_MS = 8 * 60 * 60 * 1000; // 8 hours
@@ -11,10 +29,13 @@ export const LOGIN_RATE_LIMIT_MAX_ATTEMPTS = 5;
 export const LOGIN_RATE_LIMIT_WINDOW_MS = 15 * 60 * 1000; // 15 minutes
 
 export const VALID_ROLES = new Set<UserRole>([
+  'Admin',
+  'Store Manager',
+  'Store Officer',
+  'Viewer',
   'Administrator',
   'Stock Manager',
   'Approver',
-  'Viewer',
 ]);
 
 export interface StoredCredentialRecord {
@@ -49,6 +70,9 @@ export interface SessionInfo {
   email: string;
   role: UserRole;
   department: string;
+  location: string;
+  permission: UserPermissionLevel;
+  customModules: PermissionModuleKey[];
   expiresAt: number;
 }
 
@@ -211,11 +235,10 @@ export function getEnvGasSharedSecret(): string {
   return raw;
 }
 
-export const ALLOWED_STOCK_EMAIL_DOMAIN = '';
+export const ALLOWED_STOCK_EMAIL_DOMAIN = ALLOWED_EMAIL_DOMAIN;
 
 export function isAllowedStockEmail(email: string): boolean {
-  const clean = String(email || '').trim().toLowerCase();
-  return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(clean);
+  return isOfficialMagicBusEmail(email);
 }
 
 export function formatStaffNameFromEmail(email: string): string {
@@ -247,7 +270,7 @@ export function verifyUserCredentials(
     return false;
   }
   const envPasscode = getEnvAdminPasscode();
-  if (envPasscode && user.role === 'Administrator' && user.userId === 'USR-001') {
+  if (envPasscode && normalizeUserRole(user.role) === 'Admin' && user.userId === 'USR-001') {
     if (timingSafeStringEqual(plainPassword, envPasscode)) {
       return true;
     }
@@ -459,16 +482,32 @@ export function sanitizeUserForClient(
   creds: CredentialsStore = loadCredentials(),
 ): UserAccount {
   const hasEnvAdminPass = Boolean(
-    getEnvAdminPasscode() && user.role === 'Administrator' && user.userId === 'USR-001',
+    getEnvAdminPasscode() && normalizeUserRole(user.role) === 'Admin' && user.userId === 'USR-001',
   );
+  const canonicalRole = normalizeUserRole(user.role);
+  const permission = normalizePermissionLevel(user.permission, user.role);
+  const location =
+    user.location && String(user.location).trim()
+      ? String(user.location).trim()
+      : canonicalRole === 'Admin' && permission === 'Full Access'
+        ? ALL_LOCATIONS_VALUE
+        : '';
   const clean: UserAccount = {
     userId: user.userId,
     userName: user.userName,
     email: user.email,
     role: user.role,
     department: user.department || '',
+    location,
+    permission,
+    customModules: Array.isArray(user.customModules) ? user.customModules : [],
     activeStatus: user.activeStatus || 'Active',
     lastLoginTime: user.lastLoginTime || '',
+    addedDate: user.addedDate || '',
+    addedBy: user.addedBy || '',
+    modifiedDate: user.modifiedDate || '',
+    modifiedBy: user.modifiedBy || '',
+    remarks: user.remarks || '',
     hasPassword: hasEnvAdminPass || Boolean(creds.users?.[user.userId]?.passwordHash),
   };
   return clean;
@@ -544,11 +583,28 @@ export function authenticateSessionRequest(
     return {
       ok: false,
       status: 401,
-      error: 'User account is inactive or no longer authorized.',
+      error: AUTH_ERROR_MESSAGES.INACTIVE,
+    };
+  }
+  if (!isAllowedStockEmail(liveUser.email)) {
+    revokeSessionByToken(token, sessionsFilePath);
+    return {
+      ok: false,
+      status: 401,
+      error: AUTH_ERROR_MESSAGES.INVALID_DOMAIN,
     };
   }
 
   const role: UserRole = VALID_ROLES.has(liveUser.role) ? liveUser.role : 'Viewer';
+  const permission = normalizePermissionLevel(liveUser.permission, role);
+  const canonicalRole = normalizeUserRole(role);
+  const location =
+    liveUser.location && String(liveUser.location).trim()
+      ? String(liveUser.location).trim()
+      : canonicalRole === 'Admin' && permission === 'Full Access'
+        ? ALL_LOCATIONS_VALUE
+        : '';
+
   const sessionUser: SessionInfo = {
     tokenHash: record.tokenHash,
     userId: liveUser.userId,
@@ -556,6 +612,9 @@ export function authenticateSessionRequest(
     email: liveUser.email,
     role,
     department: liveUser.department || '',
+    location,
+    permission,
+    customModules: Array.isArray(liveUser.customModules) ? liveUser.customModules : [],
     expiresAt: record.expiresAt,
   };
   req.sessionUser = sessionUser;
@@ -584,12 +643,28 @@ export function createRequireAuthMiddleware(
 }
 
 export function requireRole(allowed: UserRole[]) {
+  const allowedNormalized = new Set(allowed.map((r) => normalizeUserRole(r)));
   return (req: AuthedRequest, res: Response, next: NextFunction) => {
     if (!req.sessionUser) {
       res.status(401).json({ error: STOCK_AUTH_REQUIRED_MESSAGE, code: 'AUTH_REQUIRED' });
       return;
     }
-    if (!allowed.includes(req.sessionUser.role)) {
+    const reqMethod = String(req.method || 'GET').toUpperCase();
+    const isWriteMethod = reqMethod !== 'GET' && reqMethod !== 'HEAD' && reqMethod !== 'OPTIONS';
+    const userCanonical = normalizeUserRole(req.sessionUser.role);
+    const hasExactOrCanonical =
+      allowed.includes(req.sessionUser.role) || allowedNormalized.has(userCanonical);
+
+    // Block all writes for Read Only / Viewer users even if their role label is elevated
+    if (isWriteMethod && isReadOnlyUser(req.sessionUser)) {
+      res.status(403).json({
+        error: AUTH_ERROR_MESSAGES.FORBIDDEN,
+        code: 'FORBIDDEN',
+      });
+      return;
+    }
+
+    if (!hasExactOrCanonical) {
       res.status(403).json({
         error: `Role "${req.sessionUser.role}" cannot perform this action. Required: ${allowed.join(' or ')}.`,
         code: 'FORBIDDEN',
@@ -598,4 +673,34 @@ export function requireRole(allowed: UserRole[]) {
     }
     next();
   };
+}
+
+export function requireModulePermission(
+  moduleKey: PermissionModuleKey,
+  mode: 'read' | 'write' = 'read',
+) {
+  return (req: AuthedRequest, res: Response, next: NextFunction) => {
+    if (!req.sessionUser) {
+      res.status(401).json({ error: STOCK_AUTH_REQUIRED_MESSAGE, code: 'AUTH_REQUIRED' });
+      return;
+    }
+    if (moduleKey === 'users' && mode === 'write') {
+      if (!canUserManageUsers(req.sessionUser)) {
+        res.status(403).json({ error: AUTH_ERROR_MESSAGES.FORBIDDEN, code: 'FORBIDDEN' });
+        return;
+      }
+      next();
+      return;
+    }
+    if (!canUserAccessModule(req.sessionUser, moduleKey, mode)) {
+      res.status(403).json({ error: AUTH_ERROR_MESSAGES.FORBIDDEN, code: 'FORBIDDEN' });
+      return;
+    }
+    next();
+  };
+}
+
+export function isSessionGlobalLocation(user?: SessionInfo): boolean {
+  if (!user) return false;
+  return isGlobalLocationAccess(user);
 }

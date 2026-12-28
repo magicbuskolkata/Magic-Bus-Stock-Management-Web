@@ -22,6 +22,7 @@ import {
   loadCredentials,
   needsInitialAdminSetup,
   recordFailedLoginAttempt,
+  requireModulePermission,
   requireRole,
   revokeSessionByToken,
   revokeUserSessions,
@@ -32,6 +33,78 @@ import {
   verifyUserCredentials,
   type AuthedRequest,
 } from './server/auth';
+import {
+  ALL_LOCATIONS_VALUE,
+  AUTH_ERROR_MESSAGES,
+  isGlobalLocationAccess,
+  matchesAssignedLocation,
+  normalizePermissionLevel,
+  normalizeUserRole,
+} from './src/utils/userPermissions.ts';
+
+function resolveScopedLocationQuery(
+  sessionUser: NonNullable<AuthedRequest['sessionUser']>,
+  requestedLocation: string,
+  locationsDirectory: LocationMaster[],
+): { ok: true; locationId?: string } | { ok: false; error: string } {
+  const cleanRequested = requestedLocation.trim();
+  if (isGlobalLocationAccess(sessionUser)) {
+    return { ok: true, locationId: cleanRequested || undefined };
+  }
+  const assigned = String(sessionUser.location || '').trim();
+  if (!assigned) {
+    return { ok: false, error: AUTH_ERROR_MESSAGES.LOCATION_REQUIRED };
+  }
+  if (cleanRequested) {
+    if (!matchesAssignedLocation(assigned, cleanRequested, cleanRequested, locationsDirectory)) {
+      return { ok: false, error: AUTH_ERROR_MESSAGES.LOCATION_DENIED };
+    }
+    return { ok: true, locationId: cleanRequested };
+  }
+  return { ok: true, locationId: assigned };
+}
+
+function scopeDatabaseForSession(
+  db: StockDatabase,
+  sessionUser: NonNullable<AuthedRequest['sessionUser']>,
+): StockDatabase {
+  if (isGlobalLocationAccess(sessionUser)) {
+    return db;
+  }
+  const assigned = String(sessionUser.location || '').trim();
+  if (!assigned) {
+    return {
+      ...db,
+      openingStock: [],
+      inwardsStock: [],
+      outwardsStock: [],
+      interProjectTransfers: [],
+      stockSummary: [],
+    };
+  }
+  const locDir = db.locations || [];
+  const matches = (locId?: string, locName?: string) =>
+    matchesAssignedLocation(assigned, locId, locName, locDir);
+  const getLocName = (r: { locationName?: string; stockLocationName?: string }) =>
+    r.locationName || r.stockLocationName || '';
+  return {
+    ...db,
+    openingStock: (db.openingStock || []).filter((r) =>
+      matches(r.locationId, getLocName(r as { locationName?: string; stockLocationName?: string })),
+    ),
+    inwardsStock: (db.inwardsStock || []).filter((r) =>
+      matches(r.locationId, getLocName(r as { locationName?: string; stockLocationName?: string })),
+    ),
+    outwardsStock: (db.outwardsStock || []).filter((r) =>
+      matches(r.locationId, getLocName(r as { locationName?: string; stockLocationName?: string })),
+    ),
+    interProjectTransfers: (db.interProjectTransfers || []).filter(
+      (r) =>
+        matches(r.sourceLocationId, r.sourceLocationName) ||
+        matches(r.destinationLocationId, r.destinationLocationName),
+    ),
+  };
+}
 import {
   appendAuditLog,
   createBackupSnapshot,
@@ -1025,15 +1098,15 @@ async function startServer() {
           appendAuditLog(db, {
             userId: 'UNKNOWN',
             userName: cleanEmail,
-            action: 'LOGIN_DENIED_INVALID_EMAIL',
+            action: 'LOGIN_DENIED_DOMAIN',
             entityType: 'Security',
             entityId: cleanEmail,
-            details: 'Blocked sign-in attempt with invalid email format',
+            details: 'Blocked sign-in attempt from unauthorized email domain',
           });
         }).catch(() => {});
-        res.status(400).json({
-          error: 'Please enter a valid email address.',
-          code: 'INVALID_EMAIL',
+        res.status(403).json({
+          error: AUTH_ERROR_MESSAGES.INVALID_DOMAIN,
+          code: 'DOMAIN_NOT_ALLOWED',
         });
         return;
       }
@@ -1051,11 +1124,11 @@ async function startServer() {
             userId: liveUser.userId,
             userName: liveUser.userName,
             action: 'LOGIN_DENIED_INACTIVE',
-            entityType: 'UserAccount',
+            entityType: 'UserPermissions',
             entityId: liveUser.userId,
             details: 'Blocked sign-in attempt by Inactive user',
           });
-          return { blockedInactive: true as const };
+          return { blockedInactive: true as const, blockedUnregistered: false as const };
         }
 
         if (!liveUser) {
@@ -1065,7 +1138,7 @@ async function startServer() {
             action: 'LOGIN_DENIED_UNREGISTERED',
             entityType: 'Security',
             entityId: cleanEmail,
-            details: 'Blocked sign-in attempt: email is not registered in User Access',
+            details: 'Blocked sign-in attempt: email is not registered in User Permissions',
           });
           return { blockedUnregistered: true as const, blockedInactive: false as const };
         }
@@ -1076,9 +1149,9 @@ async function startServer() {
           userId: liveUser.userId,
           userName: liveUser.userName,
           action: 'USER_LOGIN',
-          entityType: 'UserAccount',
+          entityType: 'UserPermissions',
           entityId: liveUser.userId,
-          details: `Signed in via registered email (${liveUser.role})`,
+          details: `Signed in via official @magicbusindia.org email (${liveUser.role})`,
         });
 
         return {
@@ -1090,7 +1163,7 @@ async function startServer() {
 
       if (outcome.blockedUnregistered) {
         res.status(403).json({
-          error: `Access denied. "${cleanEmail}" is not registered in User Access. Contact an Administrator.`,
+          error: AUTH_ERROR_MESSAGES.NOT_AUTHORIZED,
           code: 'USER_NOT_REGISTERED',
         });
         return;
@@ -1098,7 +1171,7 @@ async function startServer() {
 
       if (outcome.blockedInactive) {
         res.status(403).json({
-          error: 'Your account is Inactive. Please contact your Administrator.',
+          error: AUTH_ERROR_MESSAGES.INACTIVE,
           code: 'ACCOUNT_INACTIVE',
         });
         return;
@@ -1152,6 +1225,9 @@ async function startServer() {
         email: req.sessionUser!.email,
         role: req.sessionUser!.role,
         department: req.sessionUser!.department,
+        location: req.sessionUser!.location,
+        permission: req.sessionUser!.permission,
+        customModules: req.sessionUser!.customModules,
         expiresAt: req.sessionUser!.expiresAt,
       },
     });
@@ -1295,9 +1371,10 @@ async function startServer() {
         }
       }
       const sanitized = sanitizeDatabaseForClient(db, loadCredentials());
+      const scoped = scopeDatabaseForSession(sanitized, req.sessionUser!);
       res.json({
-        ...sanitized,
-        stockSummary: buildStockSummaryRows(sanitized),
+        ...scoped,
+        stockSummary: buildStockSummaryRows(scoped),
       });
     } catch (err) {
       res.status(500).json({ error: (err as Error).message });
@@ -1329,9 +1406,18 @@ async function startServer() {
         return;
       }
       const db = loadDatabase();
+      const locScope = resolveScopedLocationQuery(
+        req.sessionUser!,
+        String(req.query.locationId || ''),
+        db.locations || [],
+      );
+      if (!locScope.ok) {
+        res.status(403).json({ error: locScope.error });
+        return;
+      }
       const stockSummary = buildStockSummaryRows(db, {
         projectId: String(req.query.projectId || '') || undefined,
-        locationId: String(req.query.locationId || '').trim() || undefined,
+        locationId: locScope.locationId,
         categoryName: String(req.query.categoryName || '') || undefined,
         itemId: String(req.query.itemId || '') || undefined,
         variantId: String(req.query.variantId || '') || undefined,
@@ -1413,11 +1499,21 @@ async function startServer() {
         return;
       }
       const projectId = String(req.query.projectId || '').trim();
-      const locationId = String(req.query.locationId || '').trim();
+      const requestedLocationId = String(req.query.locationId || '').trim();
       const itemId = String(req.query.itemId || '').trim();
       const variantId = String(req.query.variantId || '').trim();
       const mode = String(req.query.mode || '').trim().toLowerCase();
       const db = loadDatabase();
+      const locScope = resolveScopedLocationQuery(
+        req.sessionUser!,
+        requestedLocationId,
+        db.locations || [],
+      );
+      if (!locScope.ok) {
+        res.status(403).json({ error: locScope.error });
+        return;
+      }
+      const locationId = locScope.locationId || '';
 
       if (projectId && itemId && locationId && mode !== 'ledger') {
         const locBal = calculateProjectLocationItemStock({
@@ -1498,9 +1594,18 @@ async function startServer() {
         return;
       }
       const db = loadDatabase();
+      const locScope = resolveScopedLocationQuery(
+        req.sessionUser!,
+        String(req.query.locationId || ''),
+        db.locations || [],
+      );
+      if (!locScope.ok) {
+        res.status(403).json({ error: locScope.error });
+        return;
+      }
       const ledger = buildProjectItemStockLedger(db, {
         projectId: String(req.query.projectId || '') || undefined,
-        locationId: String(req.query.locationId || '').trim() || undefined,
+        locationId: locScope.locationId,
         categoryName: String(req.query.categoryName || '') || undefined,
         itemId: String(req.query.itemId || '') || undefined,
         variantId: String(req.query.variantId || '') || undefined,
@@ -1523,7 +1628,16 @@ async function startServer() {
       }
       const db = loadDatabase();
       const reportType = String(req.query.reportType || 'category-stock');
-      const locationId = String(req.query.locationId || '').trim() || undefined;
+      const locScope = resolveScopedLocationQuery(
+        req.sessionUser!,
+        String(req.query.locationId || ''),
+        db.locations || [],
+      );
+      if (!locScope.ok) {
+        res.status(403).json({ error: locScope.error });
+        return;
+      }
+      const locationId = locScope.locationId;
       if (reportType === 'location-stock') {
         const rawStatus = String(req.query.stockStatus || '').trim();
         const stockStatus: LocationStockFilter['stockStatus'] =
@@ -5914,11 +6028,11 @@ async function startServer() {
     },
   );
 
-  // User Management (Administrator only)
+  // User Access Management (Authorized Admin or Custom 'users' module)
   app.get(
     '/api/users',
     requireAuth,
-    requireRole(['Administrator']),
+    requireModulePermission('users', 'write'),
     (_req: AuthedRequest, res) => {
       const db = loadDatabase();
       const creds = loadCredentials();
@@ -5932,18 +6046,19 @@ async function startServer() {
   app.post(
     '/api/users',
     requireAuth,
-    requireRole(['Administrator']),
+    requireModulePermission('users', 'write'),
     async (req: AuthedRequest, res) => {
       try {
         const body = req.body as Partial<UserAccount> & { password?: string };
         if (!body.userName?.trim() || !body.email?.trim() || !body.role) {
-          res.status(400).json({ error: 'Name, Email, and Role are required.' });
+          res.status(400).json({ error: 'Employee Name, Official Email ID, and Role are required.' });
           return;
         }
         const cleanEmail = body.email.trim().toLowerCase();
         if (!isAllowedStockEmail(cleanEmail)) {
           res.status(400).json({
-            error: 'Please enter a valid email address for the user account.',
+            error: AUTH_ERROR_MESSAGES.INVALID_DOMAIN,
+            code: 'DOMAIN_NOT_ALLOWED',
           });
           return;
         }
@@ -5951,6 +6066,16 @@ async function startServer() {
           res.status(400).json({ error: 'Invalid role selected.' });
           return;
         }
+        const canonicalRole = normalizeUserRole(body.role);
+        const permission = normalizePermissionLevel(body.permission, canonicalRole);
+        const status = body.activeStatus === 'Inactive' ? 'Inactive' : 'Active';
+        const location = String(body.location || '').trim() ||
+          (canonicalRole === 'Admin' && permission === 'Full Access' ? ALL_LOCATIONS_VALUE : '');
+        if (status === 'Active' && !location) {
+          res.status(400).json({ error: AUTH_ERROR_MESSAGES.LOCATION_REQUIRED });
+          return;
+        }
+
         const optionalPassword = body.password !== undefined ? String(body.password).trim() : '';
         if (optionalPassword) {
           const pwCheck = validatePasswordStrength(optionalPassword);
@@ -5964,14 +6089,24 @@ async function startServer() {
           const dup = db.users.find(
             (u) => u.email.trim().toLowerCase() === cleanEmail,
           );
-          if (dup) throw new Error(`User with email ${cleanEmail} already exists.`);
+          if (dup) throw new Error(`A user with email "${cleanEmail}" already exists.`);
+          const now = new Date().toISOString();
+          const actorEmail = req.sessionUser!.email || req.sessionUser!.userName;
           const user: UserAccount = {
             userId: generateMasterCode('USR', db.users.map((u) => u.userId), 3),
             userName: body.userName!.trim(),
             email: cleanEmail,
-            role: body.role!,
+            role: canonicalRole,
             department: body.department || '',
-            activeStatus: body.activeStatus || 'Active',
+            location,
+            permission,
+            customModules: permission === 'Custom' && Array.isArray(body.customModules) ? body.customModules : [],
+            activeStatus: status,
+            addedDate: now,
+            addedBy: actorEmail,
+            modifiedDate: now,
+            modifiedBy: actorEmail,
+            remarks: String(body.remarks || '').trim(),
           };
           db.users.push(user);
           const nextCreds = optionalPassword
@@ -5981,9 +6116,9 @@ async function startServer() {
             userId: req.sessionUser!.userId,
             userName: req.sessionUser!.userName,
             action: 'CREATE_USER',
-            entityType: 'UserAccount',
+            entityType: 'UserPermissions',
             entityId: user.userId,
-            details: `Created user ${user.userName} (${user.role})`,
+            details: `Created user ${user.userName} (${user.role} / ${user.permission} / ${user.location})`,
           });
           return sanitizeUserForClient(user, nextCreds);
         });
@@ -5997,7 +6132,7 @@ async function startServer() {
   app.put(
     '/api/users/:userId',
     requireAuth,
-    requireRole(['Administrator']),
+    requireModulePermission('users', 'write'),
     async (req: AuthedRequest, res) => {
       try {
         const { userId } = req.params;
@@ -6009,33 +6144,58 @@ async function startServer() {
           const nextRole =
             body.role !== undefined
               ? VALID_ROLES.has(body.role)
-                ? body.role
+                ? normalizeUserRole(body.role)
                 : (() => {
                     throw new Error('Invalid role value.');
                   })()
-              : current.role;
+              : normalizeUserRole(current.role);
           const nextStatus =
             body.activeStatus === 'Inactive'
               ? 'Inactive'
               : body.activeStatus === 'Active'
                 ? 'Active'
                 : current.activeStatus;
+          const nextPermission =
+            body.permission !== undefined
+              ? normalizePermissionLevel(body.permission, nextRole)
+              : normalizePermissionLevel(current.permission, nextRole);
 
-          // Prevent deactivating or demoting the last active Administrator
-          if (current.role === 'Administrator' && (nextRole !== 'Administrator' || nextStatus === 'Inactive')) {
+          // Prevent deactivating or demoting the last active Admin
+          if (normalizeUserRole(current.role) === 'Admin' && (nextRole !== 'Admin' || nextStatus === 'Inactive')) {
             const otherActiveAdmins = db.users.filter(
-              (u) => u.userId !== userId && u.role === 'Administrator' && u.activeStatus !== 'Inactive',
+              (u) => u.userId !== userId && normalizeUserRole(u.role) === 'Admin' && u.activeStatus !== 'Inactive',
             );
             if (otherActiveAdmins.length === 0) {
-              throw new Error('At least one active Administrator must remain in the system.');
+              throw new Error('At least one active Admin must remain in the system.');
             }
           }
 
           const nextEmail =
             body.email !== undefined ? String(body.email).trim().toLowerCase() || current.email : current.email;
           if (!isAllowedStockEmail(nextEmail)) {
-            throw new Error('Please enter a valid email address for the user account.');
+            throw new Error(AUTH_ERROR_MESSAGES.INVALID_DOMAIN);
           }
+          const dupEmail = db.users.find(
+            (u) => u.userId !== userId && u.email.trim().toLowerCase() === nextEmail,
+          );
+          if (dupEmail) {
+            throw new Error(`A user with email "${nextEmail}" already exists.`);
+          }
+
+          const nextLocation =
+            body.location !== undefined
+              ? String(body.location).trim()
+              : current.location || (nextRole === 'Admin' && nextPermission === 'Full Access' ? ALL_LOCATIONS_VALUE : '');
+          if (nextStatus === 'Active' && !nextLocation) {
+            throw new Error(AUTH_ERROR_MESSAGES.LOCATION_REQUIRED);
+          }
+
+          const now = new Date().toISOString();
+          const actorEmail = req.sessionUser!.email || req.sessionUser!.userName;
+          const nextCustomModules =
+            body.customModules !== undefined
+              ? (nextPermission === 'Custom' && Array.isArray(body.customModules) ? body.customModules : [])
+              : (current.customModules || []);
 
           db.users[idx] = {
             userId: current.userId,
@@ -6043,11 +6203,25 @@ async function startServer() {
             email: nextEmail,
             role: nextRole,
             department: body.department !== undefined ? String(body.department).trim() : current.department,
+            location: nextLocation,
+            permission: nextPermission,
+            customModules: nextCustomModules,
             activeStatus: nextStatus,
             lastLoginTime: current.lastLoginTime,
+            addedDate: current.addedDate || '',
+            addedBy: current.addedBy || '',
+            modifiedDate: now,
+            modifiedBy: actorEmail,
+            remarks: body.remarks !== undefined ? String(body.remarks).trim() : current.remarks || '',
           };
 
-          if (nextStatus === 'Inactive' || nextRole !== current.role) {
+          if (
+            nextStatus === 'Inactive' ||
+            nextRole !== normalizeUserRole(current.role) ||
+            nextPermission !== normalizePermissionLevel(current.permission, current.role) ||
+            nextLocation !== (current.location || '') ||
+            nextEmail !== current.email
+          ) {
             revokeUserSessions(userId);
           }
 
@@ -6055,13 +6229,59 @@ async function startServer() {
             userId: req.sessionUser!.userId,
             userName: req.sessionUser!.userName,
             action: 'UPDATE_USER',
-            entityType: 'UserAccount',
+            entityType: 'UserPermissions',
             entityId: userId,
-            details: `Updated user ${db.users[idx].userName} (${db.users[idx].role}, ${db.users[idx].activeStatus})`,
+            details: `Updated user ${db.users[idx].userName} (${db.users[idx].role} / ${db.users[idx].permission} / ${db.users[idx].location} / ${db.users[idx].activeStatus})`,
           });
           return sanitizeUserForClient(db.users[idx], loadCredentials());
         });
         res.json(updated);
+      } catch (err) {
+        res.status(400).json({ error: (err as Error).message });
+      }
+    },
+  );
+
+  app.delete(
+    '/api/users/:userId',
+    requireAuth,
+    requireModulePermission('users', 'write'),
+    async (req: AuthedRequest, res) => {
+      try {
+        const { userId } = req.params;
+        const result = await runWithDbLock((db) => {
+          const idx = db.users.findIndex((u) => u.userId === userId);
+          if (idx === -1) throw new Error('User not found.');
+          const current = db.users[idx];
+          if (normalizeUserRole(current.role) === 'Admin') {
+            const otherActiveAdmins = db.users.filter(
+              (u) => u.userId !== userId && normalizeUserRole(u.role) === 'Admin' && u.activeStatus !== 'Inactive',
+            );
+            if (otherActiveAdmins.length === 0) {
+              throw new Error('At least one active Admin must remain in the system.');
+            }
+          }
+          revokeUserSessions(userId);
+          const now = new Date().toISOString();
+          const actorEmail = req.sessionUser!.email || req.sessionUser!.userName;
+          db.users[idx] = {
+            ...current,
+            activeStatus: 'Inactive',
+            modifiedDate: now,
+            modifiedBy: actorEmail,
+            remarks: `${current.remarks || ''} [Deactivated/deleted by ${actorEmail} on ${now.slice(0, 10)}]`.trim(),
+          };
+          appendAuditLog(db, {
+            userId: req.sessionUser!.userId,
+            userName: req.sessionUser!.userName,
+            action: 'SOFT_DELETE_USER',
+            entityType: 'UserPermissions',
+            entityId: userId,
+            details: `Deactivated/deleted user ${current.email}`,
+          });
+          return { userId, deleted: true, softDeleted: true, activeStatus: 'Inactive' as const };
+        });
+        res.json({ ok: true, ...result });
       } catch (err) {
         res.status(400).json({ error: (err as Error).message });
       }

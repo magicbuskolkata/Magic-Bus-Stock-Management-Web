@@ -39,18 +39,20 @@ Before deploying or changing any sheet structure:
    - This check is **100% read-only**. Inspect the execution log for:
      - `folderVerified: true`
      - `missingSheets` and `missingHeadersTotal`
-     - `rowCounts` across all 18 sheets
+     - `rowCounts` across all **19 sheets** (18 existing sheets + `User Permissions`)
      - `duplicateIssuesTotal`
-     - `activeAdminCount` (must be **≥ 1**)
-2. Verify that the **`User Access`** sheet contains at least one row with:
-   - Any valid Email ID (e.g., `@gmail.com`, `@magicbusindia.org`, or any domain)
-   - `Role`: `Administrator`
-   - `Active Status`: `Active`
-   *(Unregistered emails are always rejected; `Stock_Code.gs` never auto-creates Administrator accounts.)*
+     - `activeAdminCount` (must be **≥ 1** in `User Permissions`)
+2. Verify that the **`User Permissions`** sheet (columns A–L: `User ID | Employee Name | Email ID | Location | Role | Permission | Status | Added Date | Added By | Modified Date | Modified By | Remarks`) contains at least one row with:
+   - An official **`@magicbusindia.org`** Email ID (case-insensitive, normalized to lowercase)
+   - `Location`: `All Locations`
+   - `Role`: `Admin`
+   - `Permission`: `Full Access`
+   - `Status`: `Active`
+   *(Personal domains like `@gmail.com` / `@yahoo.com` and unregistered emails are always rejected; `Stock_Code.gs` never auto-creates accounts.)*
 3. Select **`backupAndValidateDatabase`** and click **Run**.
    - Takes a timestamped backup copy in `Magic Bus Stock Management System/Backup/Daily Backup/` **first**.
-   - Adds only missing sheets or missing column headers (preserves all existing records).
-   - Re-runs validation and confirms all 18 sheets are present.
+   - Auto-creates only missing sheets (including protected `User Permissions`) and missing columns; non-destructively migrates valid `@magicbusindia.org` rows from legacy `User Access` if `User Permissions` is empty.
+   - Re-runs validation and confirms all **19 sheets** are present.
 
 ---
 
@@ -77,9 +79,9 @@ Open **Project Settings → Script Properties**:
 
 1. Click **Deploy → New deployment** (or **Manage deployments → Edit → New version** on updates).
 2. Type: **Web app**
-3. Description: `Standalone Stock Management Backend v2.0`
+3. Description: `Standalone Stock Management Backend v2.1 (User Permissions & LBAC)`
 4. **Execute as:** `Me` (the owner of `Stock Register` and the Drive folders)
-5. **Who has access:** `Anyone` (all endpoints except `login`/`logout` enforce valid expiring session tokens + live `User Access` status + server-side role checks)
+5. **Who has access:** `Anyone` (all endpoints except `login`/`logout` enforce valid expiring session tokens, instant revocation via `REVOKED_BEFORE_`, strict `@magicbusindia.org` domain check, live `User Permissions` status, module permissions, and Location-Based Access Control)
 6. Click **Deploy** and copy the **`/exec`** Web App URL (do **not** use `/dev`).
 
 ---
@@ -96,8 +98,9 @@ Open **Project Settings → Script Properties**:
 ## Step 6: Verification Checklist After Deployment
 
 1. Confirm unauthenticated `GET <exec-url>?action=bootstrap` returns `ok: false` (`Authentication required...`).
-2. Confirm `POST <exec-url>` with `{"action":"login","email":"unregistered@example.com"}` returns `ok: false` (`USER_NOT_REGISTERED`) and adds zero rows to `User Access`.
-3. Confirm `POST <exec-url>` with `{"action":"login","email":"not-an-email"}` returns `ok: false` (`INVALID_EMAIL`).
-4. Confirm `POST <exec-url>` with any registered Active email (e.g., `@gmail.com` or `@magicbusindia.org`) returns `ok: true`, `session.token`, and `session.expiresAt`.
-5. Confirm `POST <exec-url>` with `{"action":"stockHealth","token":"<token>"}` returns `ok: true`, `matchedSheetCount: 18`, and `folderVerified: true`.
+2. Confirm `POST <exec-url>` with `{"action":"login","email":"user@gmail.com"}` returns `ok: false` (`DOMAIN_NOT_ALLOWED`: `"Please use your official @magicbusindia.org email ID."`).
+3. Confirm `POST <exec-url>` with `{"action":"login","email":"unregistered@magicbusindia.org"}` returns `ok: false` (`USER_NOT_REGISTERED`) and adds zero rows to `User Permissions`.
+4. Confirm `POST <exec-url>` with a registered Active `@magicbusindia.org` email returns `ok: true`, `session.token`, and `session.expiresAt`.
+5. Confirm `POST <exec-url>` with `{"action":"stockHealth","token":"<token>"}` returns `ok: true`, `matchedSheetCount: 19`, and `folderVerified: true`.
 6. Confirm `POST <exec-url>` with `{"action":"logout","token":"<token>"}` invalidates the token immediately.
+7. Confirm deactivating or changing a user's Role/Permission/Location immediately revokes their active session.

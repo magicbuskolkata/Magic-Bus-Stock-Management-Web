@@ -1,6 +1,25 @@
 export type ActiveStatus = 'Active' | 'Inactive';
 export type VariantTrackingFlag = 'Yes' | 'No';
-export type UserRole = 'Administrator' | 'Stock Manager' | 'Approver' | 'Viewer';
+export type CanonicalUserRole = 'Admin' | 'Store Manager' | 'Store Officer' | 'Viewer';
+export type UserRole =
+  | CanonicalUserRole
+  | 'Administrator'
+  | 'Stock Manager'
+  | 'Approver';
+export type UserPermissionLevel = 'Full Access' | 'Read Only' | 'Custom';
+export type PermissionModuleKey =
+  | 'dashboard'
+  | 'masters'
+  | 'opening'
+  | 'inwards'
+  | 'outwards'
+  | 'transfers'
+  | 'reports'
+  | 'documents'
+  | 'users'
+  | 'settings'
+  | 'audit'
+  | 'backups';
 
 export type InwardPostingStatus = 'Draft' | 'Confirmed' | 'Cancelled';
 export type ApprovalStatus = 'Pending' | 'Approved' | 'Rejected';
@@ -315,6 +334,9 @@ export interface OperatorIdentity {
   email?: string;
   role: UserRole;
   department?: string;
+  location?: string;
+  permission?: UserPermissionLevel;
+  customModules?: PermissionModuleKey[];
 }
 
 export interface UserAccount {
@@ -323,8 +345,16 @@ export interface UserAccount {
   email: string;
   role: UserRole;
   department: string;
+  location?: string;
+  permission?: UserPermissionLevel;
+  customModules?: PermissionModuleKey[];
   activeStatus: ActiveStatus;
   lastLoginTime?: string;
+  addedDate?: string;
+  addedBy?: string;
+  modifiedDate?: string;
+  modifiedBy?: string;
+  remarks?: string;
   hasPassword?: boolean;
 }
 

@@ -30,7 +30,7 @@ Standalone, production-ready inventory and stock register web application for **
 16. Location-wise Stock
 17. Document Register (Purchase Orders, GRN, Dispatch PDFs)
 18. Reports (category, brand, size, color, FY period, Excel/PDF/Print)
-19. User Access & RBAC (`Administrator`, `Stock Manager`, `Approver`, `Viewer`)
+19. User Access Management (`Admin`, `Store Manager`, `Store Officer`, `Viewer`, `Full Access` / `Read Only` / `Custom` module permissions, Location-Based Access Control, strict `@magicbusindia.org` domain restriction, protected 12-column `User Permissions` sheet, immediate session revocation)
 20. Audit Trail
 21. Backup & Restore (plus `validateStockDatabase` and `backupAndValidateDatabase`)
 22. Multi-PDF document extraction & processing (requires `GEMINI_API_KEY` or Drive OCR)
@@ -45,7 +45,8 @@ GitHub Pages (Static Frontend: ./dist-stock)
         │  CORS-safe direct POST (text/plain;charset=utf-8) — zero shared secrets
         ▼
 Standalone Google Apps Script Web App (apps_script/Stock_Code.gs)
-        │  Expiring 6h session tokens, live User Access revocation, RBAC,
+        │  Expiring 6h session tokens, strict @magicbusindia.org validation,
+        │  live User Permissions revocation, module RBAC, LBAC,
         │  LockService, idempotency protection, Drive folder confinement
         ▼
 Existing Google Sheet: "Stock Register" (Asia/Kolkata)
@@ -101,7 +102,7 @@ See **`apps_script/SETUP_GUIDE.md`** for complete Apps Script deployment instruc
 
 ## Security & Sensitive Data Handling
 
-- `.gitignore` excludes `data/`, `.env*` (except `.env.example`), `dist/`, `dist-stock/`, `server.js`, and `*.zip`.
+- `.gitignore` excludes `/data/`, `.env*` (except `.env.example`), `/dist/`, `/dist-stock/`, `server.js`, and `*.zip` (keeping `src/data/seedDatabase.ts` tracked).
 - Real stock records, credentials, and session files (`data/*.json`) are **never** included in the GitHub-ready ZIP package.
 - Session tokens are stored strictly in JavaScript memory (never `localStorage` or `sessionStorage`).
 - **If any credentials, `.env`, or `data/` files were previously committed to Git history:**

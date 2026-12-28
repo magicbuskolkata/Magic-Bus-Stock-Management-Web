@@ -23,6 +23,7 @@ import {
   needsInitialAdminSetup,
   parseCookies,
   recordFailedLoginAttempt,
+  requireModulePermission,
   requireRole,
   resetAllRateLimits,
   resolveSessionRecordByToken,
@@ -95,8 +96,10 @@ test('authenticateSessionRequest rejects unauthenticated requests, spoofed heade
     db.users.push({
       userId: 'USR-002',
       userName: 'Viewer Staff',
-      email: 'viewer@magicbus.org',
+      email: 'viewer@magicbusindia.org',
       role: 'Viewer',
+      location: 'Kolkata',
+      permission: 'Read Only',
       department: 'Programs',
       activeStatus: 'Active',
     });
@@ -231,18 +234,105 @@ test('login rate limiter blocks after 5 failed attempts within window and resets
   assert.equal(isRateLimitedLogin(key, base + 6000).limited, false);
 });
 
-test('email validation allows any syntactically valid email address and formats staff names cleanly', () => {
+test('email validation allows only official @magicbusindia.org addresses and formats staff names cleanly', () => {
   assert.equal(isAllowedStockEmail('sanju.kumar@magicbusindia.org'), true);
   assert.equal(isAllowedStockEmail('  Riya.Das+ops@MAGICBUSINDIA.ORG '), true);
-  assert.equal(isAllowedStockEmail('magicbusindiafoundationkolkata@gmail.com'), true);
-  assert.equal(isAllowedStockEmail('staff@otherdomain.com'), true);
+  assert.equal(isAllowedStockEmail('magicbusindiafoundationkolkata@gmail.com'), false);
+  assert.equal(isAllowedStockEmail('staff@yahoo.com'), false);
+  assert.equal(isAllowedStockEmail('staff@otherdomain.com'), false);
+  assert.equal(isAllowedStockEmail('staff@magicbus.org'), false);
   assert.equal(isAllowedStockEmail('not-an-email'), false);
-  assert.equal(isAllowedStockEmail('@example.com'), false);
-  assert.equal(isAllowedStockEmail('user name@example.com'), false);
+  assert.equal(isAllowedStockEmail('@magicbusindia.org'), false);
+  assert.equal(isAllowedStockEmail('user name@magicbusindia.org'), false);
   assert.equal(isAllowedStockEmail(''), false);
 
   assert.equal(formatStaffNameFromEmail('sanju.kumar@magicbusindia.org'), 'Sanju Kumar');
   assert.equal(formatStaffNameFromEmail('stock_manager@magicbusindia.org'), 'Stock Manager');
+});
+
+test('requireModulePermission blocks Viewer writes and Store Officer access to User Management', () => {
+  const makeRes = () => {
+    const out = { status: 0, body: {} as Record<string, unknown> };
+    return {
+      out,
+      res: {
+        status: (code: number) => {
+          out.status = code;
+          return {
+            json: (payload: Record<string, unknown>) => {
+              out.body = payload;
+            },
+          };
+        },
+      } as unknown as import('express').Response,
+    };
+  };
+
+  // Viewer cannot write inwards
+  const viewerRes = makeRes();
+  let viewerNext = false;
+  requireModulePermission('inwards', 'write')(
+    {
+      sessionUser: {
+        userId: 'USR-V1',
+        userName: 'Viewer',
+        email: 'viewer@magicbusindia.org',
+        role: 'Viewer',
+        permission: 'Read Only',
+        location: 'Kolkata',
+      },
+    } as unknown as AuthedRequest,
+    viewerRes.res,
+    () => {
+      viewerNext = true;
+    },
+  );
+  assert.equal(viewerNext, false);
+  assert.equal(viewerRes.out.status, 403);
+
+  // Store Officer cannot access User Management
+  const officerRes = makeRes();
+  let officerNext = false;
+  requireModulePermission('users', 'read')(
+    {
+      sessionUser: {
+        userId: 'USR-O1',
+        userName: 'Officer',
+        email: 'officer@magicbusindia.org',
+        role: 'Store Officer',
+        permission: 'Full Access',
+        location: 'Kolkata',
+      },
+    } as unknown as AuthedRequest,
+    officerRes.res,
+    () => {
+      officerNext = true;
+    },
+  );
+  assert.equal(officerNext, false);
+  assert.equal(officerRes.out.status, 403);
+
+  // Admin with Full Access can write User Management
+  const adminRes = makeRes();
+  let adminNext = false;
+  requireModulePermission('users', 'write')(
+    {
+      sessionUser: {
+        userId: 'USR-A1',
+        userName: 'Admin',
+        email: 'admin@magicbusindia.org',
+        role: 'Admin',
+        permission: 'Full Access',
+        location: 'All Locations',
+      },
+    } as unknown as AuthedRequest,
+    adminRes.res,
+    () => {
+      adminNext = true;
+    },
+  );
+  assert.equal(adminNext, true);
+  assert.equal(adminRes.out.status, 0);
 });
 
 test('passwordless setup check, credential storage, and database sanitization work safely', () => {

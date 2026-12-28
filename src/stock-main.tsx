@@ -92,6 +92,9 @@ function StandaloneStockApp() {
       email: user.email,
       role: user.role,
       department: user.department,
+      location: user.location,
+      permission: user.permission,
+      customModules: user.customModules,
     };
     setOperatorIdentity(identity);
     setSessionUser(identity);

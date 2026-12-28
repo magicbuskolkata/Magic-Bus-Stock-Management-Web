@@ -41,6 +41,7 @@ import {
   getVariantDisplayLabel,
   LEGACY_UNSPECIFIED_VARIANT_ID,
 } from '../utils/stockEngine';
+import { isAdminRole, normalizeUserRole } from '../utils/userPermissions';
 import { SearchableSelect } from './SearchableSelect';
 
 interface InwardStockViewProps {
@@ -56,8 +57,9 @@ export function InwardStockView({
   onRefresh,
   onNotify,
 }: InwardStockViewProps) {
-  const canEdit = userRole === 'Administrator' || userRole === 'Stock Manager';
-  const isAdmin = userRole === 'Administrator';
+  const canonicalRole = normalizeUserRole(userRole);
+  const canEdit = canonicalRole === 'Admin' || canonicalRole === 'Store Manager' || canonicalRole === 'Store Officer';
+  const isAdmin = isAdminRole(userRole);
 
   const [mode, setMode] = useState<'manual' | 'pdf'>('manual');
   const [saving, setSaving] = useState(false);
