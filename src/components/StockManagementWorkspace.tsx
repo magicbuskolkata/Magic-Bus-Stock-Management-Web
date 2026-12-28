@@ -37,7 +37,6 @@ import {
   ApiError,
   getGasSessionToken,
   apiRequest,
-  getStockStorageMode,
 } from '../utils/apiClient';
 import {
   getGasConfig,
@@ -171,7 +170,6 @@ export function StockManagementWorkspace({
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
-  const [storageMode, setStorageMode] = useState<'express' | 'gas'>('express');
   const [toast, setToast] = useState<{ id: number; type: 'success' | 'error'; msg: string } | null>(
     null,
   );
@@ -316,7 +314,6 @@ export function StockManagementWorkspace({
 
       const data = await apiRequest<StockDatabase>('/api/bootstrap');
       setDb(data);
-      setStorageMode(getStockStorageMode());
     } catch (err) {
       if (err instanceof ApiError && err.status === 401) {
         setDb(null);
@@ -1102,14 +1099,6 @@ export function StockManagementWorkspace({
 
         {/* Main Workspace Content Column */}
         <div className="flex min-w-0 flex-1 flex-col">
-          {storageMode === 'gas' && (
-            <div className="no-print mx-4 mt-4 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[#F5B800]/55 bg-[#FEF6E0] px-4 py-2 text-xs font-medium text-[#0B2E59] lg:mx-6">
-              <span>
-                Live Google Apps Script Backend connected via authenticated server proxy.
-              </span>
-            </div>
-          )}
-
           {needsGoogleAuthPrompt && (
             <div className="no-print mx-4 mt-4 lg:mx-6">
               <div
