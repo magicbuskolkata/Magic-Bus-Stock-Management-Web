@@ -256,6 +256,10 @@ export interface OutwardStockEntry {
   variantSku?: string;
   locationId?: string;
   locationName?: string;
+  postedBy?: string;
+  postedByEmail?: string;
+  postedAt?: string;
+  createdByEmail?: string;
   sheetSyncStatus?: SheetSyncStatus;
   sheetSyncError?: string;
   lastSyncedAt?: string;
@@ -304,6 +308,10 @@ export interface InterProjectTransferEntry {
   sourceLocationName?: string;
   destinationLocationId?: string;
   destinationLocationName?: string;
+  postedBy?: string;
+  postedByEmail?: string;
+  postedAt?: string;
+  createdByEmail?: string;
   sheetSyncStatus?: SheetSyncStatus;
   sheetSyncError?: string;
   lastSyncedAt?: string;

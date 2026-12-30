@@ -60,6 +60,7 @@ export const INTER_PROJECT_TRANSFERS_HEADERS = [
 export type InterProjectTransferHeader = (typeof INTER_PROJECT_TRANSFERS_HEADERS)[number];
 
 export type TransferWorkflowAction =
+  | 'post'
   | 'submit'
   | 'approve'
   | 'reject'
@@ -68,9 +69,9 @@ export type TransferWorkflowAction =
   | 'cancel';
 
 export const TRANSFER_ALLOWED_TRANSITIONS: Record<TransferStatus, TransferStatus[]> = {
-  Draft: ['Pending Approval', 'Cancelled'],
-  'Pending Approval': ['Approved', 'Rejected', 'Cancelled'],
-  Approved: ['Dispatched / In Transit', 'Cancelled'],
+  Draft: ['Received / Completed', 'Cancelled'],
+  'Pending Approval': ['Received / Completed', 'Cancelled'],
+  Approved: ['Received / Completed', 'Dispatched / In Transit', 'Cancelled'],
   'Dispatched / In Transit': ['Received / Completed'],
   'Received / Completed': [],
   Rejected: [],
@@ -110,18 +111,38 @@ export function getTargetStatusForTransferAction(
   action: TransferWorkflowAction,
 ): TransferStatus {
   switch (action) {
+    case 'post':
+    case 'receive':
+      return 'Received / Completed';
     case 'submit':
-      return 'Pending Approval';
+      return 'Received / Completed';
     case 'approve':
       return 'Approved';
     case 'reject':
       return 'Rejected';
     case 'dispatch':
       return 'Dispatched / In Transit';
-    case 'receive':
-      return 'Received / Completed';
     case 'cancel':
       return 'Cancelled';
+  }
+}
+
+export function formatTransferDisplayStatus(status: TransferStatus | string): string {
+  const normalized = normalizeTransferStatus(status);
+  switch (normalized) {
+    case 'Received / Completed':
+      return 'Posted';
+    case 'Dispatched / In Transit':
+      return 'In Transit';
+    case 'Cancelled':
+      return 'Cancelled';
+    case 'Rejected':
+      return 'Cancelled';
+    case 'Draft':
+    case 'Pending Approval':
+    case 'Approved':
+    default:
+      return 'Draft';
   }
 }
 
@@ -140,9 +161,7 @@ export function canRolePerformTransferAction(
   const raw = String(role || '').trim().toLowerCase();
   if (raw === 'viewer' || !raw) return false;
   if (action === 'approve' || action === 'reject') {
-    if (raw === 'stock manager' || raw === 'store officer') return false;
-    const canonical = normalizeUserRole(role);
-    return canonical === 'Admin' || canonical === 'Store Manager';
+    return false;
   }
   const canonical = normalizeUserRole(role);
   return canonical === 'Admin' || canonical === 'Store Manager' || canonical === 'Store Officer';
@@ -484,6 +503,10 @@ export function normalizeRemoteTransferEntry(
     sourceLocationName: String(raw.sourceLocationName || '').trim() || undefined,
     destinationLocationId: String(raw.destinationLocationId || '').trim() || undefined,
     destinationLocationName: String(raw.destinationLocationName || '').trim() || undefined,
+    postedBy: raw.postedBy ? String(raw.postedBy).trim() : undefined,
+    postedByEmail: raw.postedByEmail ? String(raw.postedByEmail).trim() : undefined,
+    postedAt: raw.postedAt ? String(raw.postedAt).trim() : undefined,
+    createdByEmail: raw.createdByEmail ? String(raw.createdByEmail).trim() : undefined,
     sheetSyncStatus: 'synced',
     sheetSyncError: undefined,
     lastSyncedAt: syncedAt,
@@ -557,6 +580,10 @@ export function mergeTransfersFromSheet(
       sourceLocationName: remote.sourceLocationName || local.sourceLocationName,
       destinationLocationId: remote.destinationLocationId || local.destinationLocationId,
       destinationLocationName: remote.destinationLocationName || local.destinationLocationName,
+      postedBy: remote.postedBy || local.postedBy,
+      postedByEmail: remote.postedByEmail || local.postedByEmail,
+      postedAt: remote.postedAt || local.postedAt,
+      createdByEmail: remote.createdByEmail || local.createdByEmail,
       sheetSyncStatus: 'synced',
       sheetSyncError: undefined,
       lastSyncedAt: syncedAt,

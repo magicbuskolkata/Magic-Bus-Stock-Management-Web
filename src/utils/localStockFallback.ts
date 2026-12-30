@@ -1717,8 +1717,7 @@ export function handleBrowserStockRequest<T>(
     const receivingLoc = resolveActiveLocation(db, b.locationId, 'Receiving Location');
     const emp = db.employees.find((e) => e.employeeId === b.employeeId);
     if (!emp) throw new Error('Selected employee not found.');
-    const canApprove = operator.role === 'Administrator' || operator.role === 'Approver';
-    const shouldDispatch = Boolean(b.confirmDispatchNow) && canApprove;
+    const shouldDispatch = Boolean(b.confirmDispatchNow);
     const created: OutwardStockEntry[] = [];
     const allocatedByVariant = new Map<string, number>();
     const now = new Date().toISOString();
@@ -1792,6 +1791,10 @@ export function handleBrowserStockRequest<T>(
         documentLink: b.documentLink || '',
         enteredBy: operator.userName,
         entryTimestamp: now,
+        createdByEmail: operator.email,
+        postedBy: shouldDispatch ? operator.userName : undefined,
+        postedByEmail: shouldDispatch ? operator.email : undefined,
+        postedAt: shouldDispatch ? now : undefined,
         remarks: line.remarks || b.remarks || '',
         variantId: resolvedVariant.variantId || undefined,
         variantSku: resolvedVariant.variantSku || undefined,
@@ -1816,30 +1819,21 @@ export function handleBrowserStockRequest<T>(
     const issueNumber = decodeURIComponent(outwardMatch[1]);
     const entry = db.outwardsStock.find((o) => o.issueNumber === issueNumber);
     if (!entry) throw new Error('Outward issue record not found.');
-    const action = body.action as 'approve' | 'reject' | 'dispatch' | 'cancel';
-    if ((action === 'approve' || action === 'reject') && operator.role !== 'Approver' && operator.role !== 'Administrator') {
-      throw new Error('Only Approvers or Administrators can approve/reject requisitions.');
+    const action = body.action as 'post' | 'dispatch' | 'approve' | 'reject' | 'cancel';
+    if (action === 'approve' || action === 'reject') {
+      throw new Error('Approval workflow has been removed. Use direct posting (Print Preview → Submit) instead.');
     }
     if (action === 'cancel' && entry.dispatchStatus === 'Dispatched' && operator.role !== 'Administrator') {
-      throw new Error('Only Administrators can reverse/cancel a dispatched issue.');
+      throw new Error('Only Administrators can reverse/cancel a posted issue.');
     }
     const nextIssuedQty = body.issuedQuantity !== undefined ? Number(body.issuedQuantity) : entry.issuedQuantity;
-    if (action === 'approve') {
-      entry.issuedQuantity = nextIssuedQty;
-      entry.approvalStatus = 'Approved';
-      entry.approvedBy = operator.userName;
-    } else if (action === 'reject') {
-      entry.issuedQuantity = nextIssuedQty;
-      entry.approvalStatus = 'Rejected';
-      entry.dispatchStatus = 'Cancelled';
-      entry.approvedBy = operator.userName;
-    } else if (action === 'dispatch') {
-      if (entry.approvalStatus === 'Rejected') throw new Error('Cannot dispatch a rejected requisition.');
-      if (entry.dispatchStatus === 'Dispatched') {
-        throw new Error(`Issue ${entry.issueNumber} is already Dispatched.`);
+    const now = new Date().toISOString();
+    if (action === 'post' || action === 'dispatch') {
+      if (entry.approvalStatus === 'Rejected' || entry.dispatchStatus === 'Cancelled') {
+        throw new Error('Cannot post a cancelled issue.');
       }
-      if (entry.approvalStatus === 'Pending' && operator.role !== 'Approver' && operator.role !== 'Administrator') {
-        throw new Error('Requisition must be approved by an Approver before dispatch.');
+      if (entry.dispatchStatus === 'Dispatched') {
+        throw new Error(`Issue ${entry.issueNumber} is already Posted.`);
       }
       const stock = calculateProjectLocationItemStock({
         projectId: entry.projectId,
@@ -1862,22 +1856,30 @@ export function handleBrowserStockRequest<T>(
         userRole: operator.role,
         locationLabel: stock.location.locationName,
       });
-      if (!check.valid) throw new Error(check.reason || 'Dispatch blocked.');
+      if (!check.valid) throw new Error(check.reason || 'Posting blocked.');
       entry.issuedQuantity = nextIssuedQty;
-      if (entry.approvalStatus === 'Pending') {
-        entry.approvalStatus = 'Approved';
-        entry.approvedBy = operator.userName;
-      }
+      entry.approvalStatus = 'Approved';
+      entry.approvedBy = operator.userName;
       entry.dispatchStatus = 'Dispatched';
-      entry.dispatchDate = String(body.dispatchDate || new Date().toISOString().slice(0, 10));
+      entry.dispatchDate = String(body.dispatchDate || now.slice(0, 10));
+      entry.postedBy = operator.userName;
+      entry.postedByEmail = operator.email;
+      entry.postedAt = now;
       if (body.receivedDate) entry.receivedDate = String(body.receivedDate);
     } else if (action === 'cancel') {
       entry.dispatchStatus = 'Cancelled';
     }
     if (body.remarks !== undefined) entry.remarks = String(body.remarks);
     entry.modifiedBy = operator.userName;
-    entry.modificationTime = new Date().toISOString();
-    appendAudit(db, operator, `OUTWARD_${action.toUpperCase()}`, 'OutwardsStock', entry.issueNumber, `${action} on ${entry.issueNumber}`);
+    entry.modificationTime = now;
+    appendAudit(
+      db,
+      operator,
+      action === 'post' || action === 'dispatch' ? 'POST_MATERIAL_ISSUE' : `OUTWARD_${action.toUpperCase()}`,
+      'OutwardsStock',
+      entry.issueNumber,
+      `${action === 'post' || action === 'dispatch' ? 'Posted' : action} on ${entry.issueNumber} · By: ${operator.userName}${operator.email ? ` <${operator.email}>` : ''}`,
+    );
     saveBrowserStockDb(db);
     return entry as unknown as T;
   }

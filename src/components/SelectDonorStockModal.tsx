@@ -619,7 +619,7 @@ export function SelectDonorStockModal({
               <p className="text-slate-500">
                 {canClearExistingPlan
                   ? 'Confirm to remove the staged transfer allocations from this item row.'
-                  : 'Select one or more source projects. Stock transfers remain in Pending Approval until approved, dispatched, and received.'}
+                  : 'Select one or more source projects. Stock transfers post immediately with full audit trail (no approval required).'}
               </p>
             ) : totals.isFullyCovered ? (
               <p className="flex items-center gap-1.5 font-medium text-emerald-700">

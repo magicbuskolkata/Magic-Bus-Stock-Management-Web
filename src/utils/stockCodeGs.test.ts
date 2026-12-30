@@ -1024,3 +1024,186 @@ test('Stock_Code.gs login+bootstrap prefetch, DB binding cache, bootstrap cache 
   assert.equal(auditIds[auditIds.length - 1], `AUD-${String(auditIds.length).padStart(4, '0')}`);
 });
 
+test('Stock_Code.gs allows direct Material Issue and Stock Transfer posting for write roles without approval gates, locks audit identity server-side, and prevents duplicates', () => {
+  const env = createStockGasVm();
+  const adminToken = (loginDirect(env, 'admin@magicbusindia.org').session as { token: string }).token;
+
+  // Create Kolkata Hub location + two projects + category + item + employee
+  const loc = env.callPost({ action: 'createLocation', token: adminToken, data: { locationName: 'Kolkata Hub', locationCode: 'KOL' } });
+  const locId = (loc.data as { locationId: string }).locationId;
+  const projA = env.callPost({ action: 'createProject', token: adminToken, data: { projectId: 'PRJ-A', projectName: 'Project Alpha' } });
+  const projB = env.callPost({ action: 'createProject', token: adminToken, data: { projectId: 'PRJ-B', projectName: 'Project Beta' } });
+  const cat = env.callPost({ action: 'createCategory', token: adminToken, data: { categoryName: 'Sports' } });
+  const item = env.callPost({
+    action: 'createItem',
+    token: adminToken,
+    data: {
+      itemCode: 'KIT-01',
+      itemName: 'Jersey Kit',
+      categoryId: (cat.data as { categoryId: string }).categoryId,
+      categoryName: 'Sports',
+      unit: 'Nos',
+    },
+  });
+  const itemId = (item.data as { itemId: string }).itemId;
+  const emp = env.callPost({
+    action: 'createEmployee',
+    token: adminToken,
+    data: { employeeId: 'EMP-10', employeeName: 'Asha Roy', projectId: 'PRJ-A' },
+  });
+  assert.equal(projA.ok, true);
+  assert.equal(projB.ok, true);
+  assert.equal(emp.ok, true);
+
+  // Add 10 opening stock to PRJ-A @ Kolkata Hub
+  const openRes = env.callPost({
+    action: 'addOpeningStock',
+    token: adminToken,
+    data: {
+      openingDate: '2026-04-01',
+      projectId: 'PRJ-A',
+      locationId: locId,
+      lines: [{ itemId, itemQuantity: 10 }],
+    },
+  });
+  assert.equal(openRes.ok, true);
+
+  // Create Store Officer assigned to Kolkata Hub
+  const offCreate = env.callPost({
+    action: 'createUser',
+    token: adminToken,
+    data: {
+      userName: 'Riya Officer',
+      email: 'riya.officer@magicbusindia.org',
+      location: 'Kolkata Hub',
+      role: 'Store Officer',
+      permission: 'Full Access',
+      activeStatus: 'Active',
+    },
+  });
+  assert.equal(offCreate.ok, true, String(offCreate.error || ''));
+  const officerToken = (loginDirect(env, 'riya.officer@magicbusindia.org').session as { token: string }).token;
+
+  // 1) Store Officer directly posts a Material Issue (3 units) — attempt to spoof postedBy / postedByEmail
+  const issuePayload = {
+    action: 'createOutward',
+    token: officerToken,
+    clientRequestId: 'REQ-ISS-DIRECT-1',
+    data: {
+      requisitionDate: '2026-04-05',
+      dispatchDate: '2026-04-05',
+      projectId: 'PRJ-A',
+      locationId: locId,
+      employeeId: 'EMP-10',
+      confirmDispatchNow: true,
+      postedBy: 'SPOOFED ADMIN',
+      postedByEmail: 'spoof@magicbusindia.org',
+      remarks: 'Direct post test',
+      lines: [{ itemId, requiredQuantity: 3, issuedQuantity: 3 }],
+    },
+  };
+  const issRes = env.callPost(issuePayload);
+  assert.equal(issRes.ok, true, String(issRes.error || ''));
+  const createdEntries = (issRes.data as { entries: Array<{ issueNumber: string; dispatchStatus: string; postedBy?: string; postedByEmail?: string }> }).entries;
+  assert.equal(createdEntries.length, 1);
+  assert.equal(createdEntries[0].dispatchStatus, 'Dispatched');
+  assert.equal(createdEntries[0].postedBy, 'Riya Officer');
+  assert.equal(createdEntries[0].postedByEmail, 'riya.officer@magicbusindia.org');
+
+  // Duplicate clientRequestId blocked
+  const issDup = env.callPost(issuePayload);
+  assert.equal(issDup.ok, false);
+  assert.equal(issDup.code, 'DUPLICATE_REQUEST');
+
+  // Legacy approve/reject actions rejected for outwards
+  const rejIssApprove = env.callPost({
+    action: 'outwardAction',
+    token: officerToken,
+    issueNumber: createdEntries[0].issueNumber,
+    data: { action: 'approve' },
+  });
+  assert.equal(rejIssApprove.ok, false);
+
+  // 2) Store Officer directly posts a Stock Transfer (4 units PRJ-A -> PRJ-B) with postNow: true
+  const transferPayload = {
+    action: 'createTransfer',
+    token: officerToken,
+    clientRequestId: 'REQ-TRF-DIRECT-1',
+    data: {
+      transferDate: '2026-04-06',
+      sourceProjectId: 'PRJ-A',
+      sourceLocationId: locId,
+      destinationProjectId: 'PRJ-B',
+      destinationLocationId: locId,
+      postNow: true,
+      postedBy: 'SPOOFED ADMIN',
+      postedByEmail: 'spoof@magicbusindia.org',
+      remarks: 'Direct transfer post',
+      lines: [{ itemId, transferQuantity: 4 }],
+    },
+  };
+  const trfRes = env.callPost(transferPayload);
+  assert.equal(trfRes.ok, true, String(trfRes.error || ''));
+  const trfEntries = (trfRes.data as { entries: Array<{ transferNumber: string; status: string; postedBy?: string; postedByEmail?: string }> }).entries;
+  assert.equal(trfEntries.length, 1);
+  assert.equal(trfEntries[0].status, 'Received / Completed');
+  assert.equal(trfEntries[0].postedBy, 'Riya Officer');
+  assert.equal(trfEntries[0].postedByEmail, 'riya.officer@magicbusindia.org');
+
+  // Duplicate transfer clientRequestId blocked
+  const trfDup = env.callPost(transferPayload);
+  assert.equal(trfDup.ok, false);
+  assert.equal(trfDup.code, 'DUPLICATE_REQUEST');
+
+  // Legacy approve/reject actions rejected on transfers
+  const draftTrf = env.callPost({
+    action: 'createTransfer',
+    token: officerToken,
+    data: {
+      transferDate: '2026-04-07',
+      sourceProjectId: 'PRJ-A',
+      sourceLocationId: locId,
+      destinationProjectId: 'PRJ-B',
+      destinationLocationId: locId,
+      postNow: false,
+      lines: [{ itemId, transferQuantity: 1 }],
+    },
+  });
+  assert.equal(draftTrf.ok, true);
+  const draftNo = ((draftTrf.data as { entries: Array<{ transferNumber: string }> }).entries)[0].transferNumber;
+  assert.equal(
+    env.callPost({ action: 'transferAction', token: officerToken, transferNumber: draftNo, data: { action: 'approve' } }).ok,
+    false,
+  );
+
+  // Store Officer directly posts the legacy Draft transfer via action: 'post'
+  const postDraftRes = env.callPost({
+    action: 'transferAction',
+    token: officerToken,
+    transferNumber: draftNo,
+    clientRequestId: 'REQ-TRF-POST-DRAFT',
+    data: { action: 'post' },
+  });
+  assert.equal(postDraftRes.ok, true, String(postDraftRes.error || ''));
+  const postDraftData = postDraftRes.data as { entry: { status: string; postedBy?: string } };
+  assert.equal(postDraftData.entry.status, 'Received / Completed');
+  assert.equal(postDraftData.entry.postedBy, 'Riya Officer');
+
+  // Verify audit trail captured officer email + Posted status (never spoofed identity)
+  const auditRows = env.sheets.get('Audit Trail')!.rows.slice(1).map((r) => r.join(' '));
+  assert.ok(auditRows.some((s) => s.includes('riya.officer@magicbusindia.org') && s.includes('Posted')));
+  assert.ok(!auditRows.some((s) => s.includes('spoof@magicbusindia.org')));
+
+  // Verify exact final balances: PRJ-A = 10 - 3 - 4 - 1 = 2; PRJ-B = 4 + 1 = 5
+  const summaryRes = env.callPost({ action: 'getStockSummary', token: adminToken }) as {
+    ok: boolean;
+    stockSummary: Array<{ projectId: string; itemId: string; stockInHand: number }>;
+  };
+  assert.equal(summaryRes.ok, true);
+  const projARow = summaryRes.stockSummary.find((r) => r.projectId === 'PRJ-A' && r.itemId === itemId);
+  const projBRow = summaryRes.stockSummary.find((r) => r.projectId === 'PRJ-B' && r.itemId === itemId);
+  assert.equal(projARow?.stockInHand, 2);
+  assert.equal(projBRow?.stockInHand, 5);
+});
+
+

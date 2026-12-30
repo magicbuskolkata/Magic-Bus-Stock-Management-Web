@@ -15,6 +15,7 @@ import {
   calculateConsolidatedStockSummary,
   calculateInTransitQty,
   canRolePerformTransferAction,
+  formatTransferDisplayStatus,
   getTransferEffectiveStatusAsOf,
   getTransferHistoricalState,
   getTransferLineKey,
@@ -241,20 +242,24 @@ test('TRF sequence numbering is isolated from GRN and ISS sequences', () => {
   );
 });
 
-test('workflow transitions and role permissions enforce strict immutability and separation', () => {
-  assert.equal(isValidTransferTransition('Draft', 'Pending Approval'), true);
-  assert.equal(isValidTransferTransition('Pending Approval', 'Approved'), true);
-  assert.equal(isValidTransferTransition('Pending Approval', 'Rejected'), true);
-  assert.equal(isValidTransferTransition('Approved', 'Dispatched / In Transit'), true);
+test('workflow transitions and role permissions enforce direct posting without approval gates', () => {
+  // Direct posting allowed from Draft, Pending Approval, Approved, and legacy In Transit
+  assert.equal(isValidTransferTransition('Draft', 'Received / Completed'), true);
+  assert.equal(isValidTransferTransition('Pending Approval', 'Received / Completed'), true);
+  assert.equal(isValidTransferTransition('Approved', 'Received / Completed'), true);
   assert.equal(isValidTransferTransition('Dispatched / In Transit', 'Received / Completed'), true);
 
-  // Skip/duplicate/reverse transitions must fail
-  assert.equal(isValidTransferTransition('Draft', 'Dispatched / In Transit'), false);
-  assert.equal(isValidTransferTransition('Approved', 'Received / Completed'), false);
+  // Duplicate/reverse/terminal transitions must fail
   assert.equal(isValidTransferTransition('Dispatched / In Transit', 'Dispatched / In Transit'), false);
   assert.equal(isValidTransferTransition('Dispatched / In Transit', 'Cancelled'), false);
   assert.equal(isValidTransferTransition('Received / Completed', 'Received / Completed'), false);
   assert.equal(isValidTransferTransition('Received / Completed', 'Cancelled'), false);
+
+  assert.equal(formatTransferDisplayStatus('Received / Completed'), 'Posted');
+  assert.equal(formatTransferDisplayStatus('Draft'), 'Draft');
+  assert.equal(formatTransferDisplayStatus('Dispatched / In Transit'), 'In Transit');
+  assert.equal(formatTransferDisplayStatus('Cancelled'), 'Cancelled');
+  assert.equal(formatTransferDisplayStatus('Rejected'), 'Cancelled');
 
   assert.equal(isTransferEditable('Draft'), true);
   assert.equal(isTransferEditable('Pending Approval'), true);
@@ -265,13 +270,18 @@ test('workflow transitions and role permissions enforce strict immutability and 
   assert.equal(isTransferTerminal('Rejected'), true);
   assert.equal(isTransferTerminal('Cancelled'), true);
 
+  // Approval actions are disabled for every role; all write roles can directly post
+  assert.equal(canRolePerformTransferAction('Viewer', 'post'), false);
   assert.equal(canRolePerformTransferAction('Viewer', 'submit'), false);
+  assert.equal(canRolePerformTransferAction('Store Officer', 'post'), true);
+  assert.equal(canRolePerformTransferAction('Store Manager', 'post'), true);
+  assert.equal(canRolePerformTransferAction('Admin', 'post'), true);
+  assert.equal(canRolePerformTransferAction('Stock Manager', 'post'), true);
   assert.equal(canRolePerformTransferAction('Stock Manager', 'approve'), false);
   assert.equal(canRolePerformTransferAction('Stock Manager', 'reject'), false);
-  assert.equal(canRolePerformTransferAction('Stock Manager', 'dispatch'), true);
-  assert.equal(canRolePerformTransferAction('Stock Manager', 'receive'), true);
-  assert.equal(canRolePerformTransferAction('Approver', 'approve'), true);
-  assert.equal(canRolePerformTransferAction('Administrator', 'reject'), true);
+  assert.equal(canRolePerformTransferAction('Approver', 'approve'), false);
+  assert.equal(canRolePerformTransferAction('Administrator', 'reject'), false);
+  assert.equal(canRolePerformTransferAction('Administrator', 'post'), true);
 });
 
 test('validation rejects same project, overdraft, zero/negative qty, missing variant, and unsafe links', () => {

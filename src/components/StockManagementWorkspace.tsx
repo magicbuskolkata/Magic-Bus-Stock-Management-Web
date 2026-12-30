@@ -1271,6 +1271,7 @@ export function StockManagementWorkspace({
               <OutwardStockView
                 db={db}
                 userRole={operatorRole}
+                currentUser={sessionUser}
                 onRefresh={() => loadBootstrap(true)}
                 onNotify={notify}
                 initialSection={outwardNavTarget?.section}

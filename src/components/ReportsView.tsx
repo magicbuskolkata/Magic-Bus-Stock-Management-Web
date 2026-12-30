@@ -784,7 +784,7 @@ export function ReportsView({
                   { value: '', label: 'All Applicable Statuses' },
                   ...TRANSFER_STATUS_OPTIONS.map((st) => ({
                     value: st,
-                    label: st,
+                    label: st === 'Received / Completed' ? 'Posted' : st,
                   })),
                 ]}
               />

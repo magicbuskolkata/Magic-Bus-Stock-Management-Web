@@ -1,4 +1,4 @@
-import { type ChangeEvent, useCallback, useEffect, useMemo, useState } from 'react';
+import { type ChangeEvent, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   ArrowRight,
@@ -22,6 +22,7 @@ import {
 import { getGasConfig } from '../utils/gasBridge';
 import type {
   InterProjectTransferEntry,
+  OperatorIdentity,
   SheetSyncStatus,
   StockDatabase,
   TransferStatus,
@@ -36,6 +37,7 @@ import {
   buildSequentialTransferNumbers,
   buildTransferSummaryMetrics,
   canRolePerformTransferAction,
+  formatTransferDisplayStatus,
   formatTransferSyncStatusLabel,
   getSafeDocumentHref,
   getTransferLineKey,
@@ -60,6 +62,10 @@ import { formatProjectLabel } from '../utils/stockEngine';
 import { normalizeUserRole } from '../utils/userPermissions';
 import { SearchableSelect } from './SearchableSelect';
 import { type TransferDraftLine, TransferLineItemsEditor } from './TransferLineItemsEditor';
+import {
+  TransactionPrintPreviewModal,
+  type TransferPrintPreviewPayload,
+} from './TransactionPrintPreviewModal';
 
 let transferDraftLineCounter = 0;
 function createEmptyTransferLine(): TransferDraftLine {
@@ -92,11 +98,27 @@ function formatTransferNumberRange(numbers: string[]): string {
 interface ProjectTransferPanelProps {
   db: StockDatabase;
   userRole: UserRole;
+  currentUser?: OperatorIdentity;
   onRefresh: () => Promise<void>;
   onNotify: (type: 'success' | 'error', msg: string) => void;
   initialSearch?: string;
   onClearInitialSearch?: () => void;
   onOpenOutwardIssue?: (issueNumber: string) => void;
+}
+
+function makeTransferClientRequestId(prefix: string): string {
+  return `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
+function formatTransferPostingNow(): string {
+  return new Date().toLocaleString('en-IN', {
+    day: '2-digit',
+    month: 'short',
+    year: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+  });
 }
 
 interface TransferMutationResponse extends Partial<InterProjectTransferEntry> {
@@ -193,6 +215,7 @@ function todayIso(): string {
 export function ProjectTransferPanel({
   db,
   userRole,
+  currentUser,
   onRefresh,
   onNotify,
   initialSearch,
@@ -204,7 +227,6 @@ export function ProjectTransferPanel({
     canonicalRole === 'Admin' ||
     canonicalRole === 'Store Manager' ||
     canonicalRole === 'Store Officer';
-  const canApprove = canonicalRole === 'Admin' || canonicalRole === 'Store Manager';
 
   const transfers = useMemo(
     () => (Array.isArray(db.interProjectTransfers) ? db.interProjectTransfers : []),
@@ -282,13 +304,6 @@ export function ProjectTransferPanel({
   const [editSaving, setEditSaving] = useState(false);
   const [editError, setEditError] = useState<string | null>(null);
 
-  const [dispatchModal, setDispatchModal] = useState<{
-    entry: InterProjectTransferEntry;
-    dispatchedBy: string;
-    dispatchDate: string;
-    remarks: string;
-  } | null>(null);
-
   const [receiveModal, setReceiveModal] = useState<{
     entry: InterProjectTransferEntry;
     receivedBy: string;
@@ -298,11 +313,32 @@ export function ProjectTransferPanel({
 
   const [reasonModal, setReasonModal] = useState<{
     entry: InterProjectTransferEntry;
-    action: 'reject' | 'cancel';
+    action: 'cancel';
     reason: string;
   } | null>(null);
 
   const [historyTarget, setHistoryTarget] = useState<InterProjectTransferEntry | null>(null);
+
+  const [postingPreview, setPostingPreview] = useState<TransferPrintPreviewPayload | null>(null);
+  const [postingPreviewError, setPostingPreviewError] = useState<string | null>(null);
+  const pendingTransferPostRef = useRef<
+    | {
+        kind: 'create';
+        clientRequestId: string;
+        batchLines: Array<{
+          itemId: string;
+          variantId?: string;
+          variantSku?: string;
+          transferQuantity: number;
+        }>;
+      }
+    | {
+        kind: 'row';
+        clientRequestId: string;
+        entry: InterProjectTransferEntry;
+      }
+    | null
+  >(null);
 
   // Auto-preview next Transfer Number whenever date or transfer count changes
   useEffect(() => {
@@ -780,7 +816,86 @@ export function ProjectTransferPanel({
     }
   };
 
-  const handleCreateSubmit = async (submitForApproval: boolean) => {
+  const executeTransferCreate = async (
+    batchLines: Array<{
+      itemId: string;
+      variantId?: string;
+      variantSku?: string;
+      transferQuantity: number;
+    }>,
+    postNow: boolean,
+    clientRequestId: string,
+  ): Promise<boolean> => {
+    setSaving(true);
+    setPostingPreviewError(null);
+    try {
+      const res = await apiRequest<TransferMutationResponse>('/api/transfers', {
+        method: 'POST',
+        body: JSON.stringify({
+          transferDate,
+          sourceProjectId,
+          sourceLocationId,
+          destinationProjectId,
+          destinationLocationId,
+          dispatchedBy: dispatchedBy.trim(),
+          receivedBy: receivedBy.trim(),
+          remarks: remarks.trim(),
+          documentLink: documentLink.trim(),
+          postNow,
+          clientRequestId,
+          lines: batchLines.map((bl) => ({
+            itemId: bl.itemId,
+            variantId: bl.variantId,
+            variantSku: bl.variantSku,
+            transferQuantity: bl.transferQuantity,
+          })),
+        }),
+      });
+      const createdCount =
+        Array.isArray(res.entries) && res.entries.length > 0
+          ? res.entries.length
+          : batchLines.length;
+      const flashTitle =
+        createdCount > 1
+          ? postNow
+            ? `${createdCount} Stock Transfers Posted & Balances Updated`
+            : `${createdCount} Transfers Saved as Draft`
+          : postNow
+            ? 'Stock Transfer Posted & Balances Updated'
+            : 'Transfer Saved as Draft';
+      const flash = buildFlash(flashTitle, res);
+      setFlashConfirmation(flash);
+      resetCreateForm();
+      await onRefresh();
+      const subject =
+        flash.lineCount > 1
+          ? `${flash.lineCount} transfers (${flash.transferNumber})`
+          : flash.transferNumber;
+      if (flash.syncStatus === 'synced') {
+        setSyncWarning(null);
+        onNotify(
+          'success',
+          `${subject} ${postNow ? 'posted' : 'saved'} and synced to "${INTER_PROJECT_TRANSFERS_SHEET_NAME}".`,
+        );
+      } else {
+        onNotify(
+          'success',
+          `${subject} saved to database. Google Sheets sync ${flash.syncStatus === 'failed' ? 'failed' : 'is pending'} — use Retry Sync when ready.`,
+        );
+      }
+      return true;
+    } catch (err) {
+      const msg = (err as Error).message;
+      setFormError(msg);
+      setPostingPreviewError(msg);
+      onNotify('error', msg);
+      return false;
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleCreateSubmit = async (postNow: boolean) => {
     setFormError(null);
     if (!sourceLocationId || !destinationLocationId) {
       const msg = 'Select both Source Location and Destination Location.';
@@ -796,12 +911,16 @@ export function ProjectTransferPanel({
       const qty = line.transferQuantity.trim() === '' ? NaN : Number(line.transferQuantity);
       return {
         itemId: line.itemId,
+        itemName: item?.itemName || line.itemId,
+        itemCode: item?.itemCode,
+        unit: item?.unit || 'Nos',
         itemLabel: item
           ? `${item.itemCode} — ${item.itemName}${variant?.variantSku ? ` [${variant.variantSku}]` : ''}`
           : undefined,
         variantTracking: (requiresVariant ? 'Yes' : 'No') as 'Yes' | 'No',
         variantId: line.variantId || undefined,
         variantSku: variant?.variantSku || undefined,
+        variantLabel: variant ? [variant.size, variant.color, variant.variantSku].filter(Boolean).join(' · ') : undefined,
         transferQuantity: qty,
         availableStock: getSourceAvailable(sourceProjectId, line.itemId, line.variantId, sourceLocationId),
       };
@@ -824,68 +943,58 @@ export function ProjectTransferPanel({
       return;
     }
 
-    setSaving(true);
-    try {
-      const res = await apiRequest<TransferMutationResponse>('/api/transfers', {
-        method: 'POST',
-        body: JSON.stringify({
-          transferDate,
-          sourceProjectId,
-          sourceLocationId,
-          destinationProjectId,
-          destinationLocationId,
-          dispatchedBy: dispatchedBy.trim(),
-          receivedBy: receivedBy.trim(),
-          remarks: remarks.trim(),
-          documentLink: documentLink.trim(),
-          submitForApproval,
-          lines: batchLines.map((bl) => ({
-            itemId: bl.itemId,
-            variantId: bl.variantId,
-            variantSku: bl.variantSku,
-            transferQuantity: bl.transferQuantity,
-          })),
-        }),
-      });
-      const createdCount =
-        Array.isArray(res.entries) && res.entries.length > 0
-          ? res.entries.length
-          : batchLines.length;
-      const flashTitle =
-        createdCount > 1
-          ? submitForApproval
-            ? `${createdCount} Transfers Submitted for Approval`
-            : `${createdCount} Transfers Saved as Draft`
-          : submitForApproval
-            ? 'Transfer Submitted for Approval'
-            : 'Transfer Saved as Draft';
-      const flash = buildFlash(flashTitle, res);
-      setFlashConfirmation(flash);
-      resetCreateForm();
-      await onRefresh();
-      const subject =
-        flash.lineCount > 1
-          ? `${flash.lineCount} transfers (${flash.transferNumber})`
-          : flash.transferNumber;
-      if (flash.syncStatus === 'synced') {
-        setSyncWarning(null);
-        onNotify(
-          'success',
-          `${subject} saved and synced to "${INTER_PROJECT_TRANSFERS_SHEET_NAME}".`,
-        );
-      } else {
-        onNotify(
-          'success',
-          `${subject} saved to database. Google Sheets sync ${flash.syncStatus === 'failed' ? 'failed' : 'is pending'} — use Retry Sync when ready.`,
-        );
-      }
-    } catch (err) {
-      const msg = (err as Error).message;
-      setFormError(msg);
-      onNotify('error', msg);
-    } finally {
-      setSaving(false);
+    const clientRequestId = makeTransferClientRequestId('TRF');
+    if (!postNow) {
+      await executeTransferCreate(batchLines, false, clientRequestId);
+      return;
     }
+
+    const existingNumbers = transfers.map((t) => t.transferNumber);
+    const previewNumbers = buildSequentialTransferNumbers(
+      previewTransferNo ||
+        generateNextSequence('TRF', existingNumbers, transferDate || new Date()),
+      batchLines.length,
+      (pool) => generateNextSequence('TRF', pool, transferDate || new Date()),
+      existingNumbers,
+    );
+    pendingTransferPostRef.current = {
+      kind: 'create',
+      clientRequestId,
+      batchLines: batchLines.map((bl) => ({
+        itemId: bl.itemId,
+        variantId: bl.variantId,
+        variantSku: bl.variantSku,
+        transferQuantity: bl.transferQuantity,
+      })),
+    };
+    setPostingPreviewError(null);
+    setPostingPreview({
+      mode: 'transfer',
+      clientRequestId,
+      title: 'Stock Transfer Slip',
+      transferNumbersLabel: formatTransferNumberRange(previewNumbers) || 'Auto-assigned on submit',
+      transferDate,
+      sourceProjectId,
+      sourceProjectName: projectNameById.get(sourceProjectId) || sourceProjectId,
+      sourceLocation: getLocationDisplay(sourceLocationId) || sourceLocationId,
+      destinationProjectId,
+      destinationProjectName: projectNameById.get(destinationProjectId) || destinationProjectId,
+      destinationLocation: getLocationDisplay(destinationLocationId) || destinationLocationId,
+      remarks: remarks.trim(),
+      postedByName: currentUser?.userName || 'Operator',
+      postedByEmail: currentUser?.email || '',
+      postingDateTime: formatTransferPostingNow(),
+      lines: batchLines.map((bl, idx) => ({
+        transferNumber: previewNumbers[idx],
+        itemName: bl.itemName,
+        itemCode: bl.itemCode,
+        variantSku: bl.variantSku,
+        variantLabel: bl.variantLabel,
+        availableQty: bl.availableStock,
+        transferQuantity: bl.transferQuantity,
+        unit: bl.unit,
+      })),
+    });
   };
 
   const openEditModal = (entry: InterProjectTransferEntry) => {
@@ -975,9 +1084,10 @@ export function ProjectTransferPanel({
     entry: InterProjectTransferEntry,
     action: TransferWorkflowAction,
     payload: Record<string, string> = {},
-  ) => {
+  ): Promise<boolean> => {
     const busyKey = `${entry.transferNumber}:${action}`;
     setActionBusyKey(busyKey);
+    if (action === 'post') setPostingPreviewError(null);
     try {
       const res = await apiRequest<TransferMutationResponse>(
         `/api/transfers/${encodeURIComponent(entry.transferNumber)}/action`,
@@ -987,11 +1097,12 @@ export function ProjectTransferPanel({
         },
       );
       const titles: Record<TransferWorkflowAction, string> = {
-        submit: 'Transfer Submitted for Approval',
-        approve: 'Transfer Approved',
-        reject: 'Transfer Rejected',
+        post: 'Stock Transfer Posted & Balances Updated',
+        submit: 'Stock Transfer Posted & Balances Updated',
+        approve: 'Stock Transfer Posted & Balances Updated',
+        reject: 'Transfer Cancelled',
         dispatch: 'Transfer Dispatched — Now In Transit',
-        receive: 'Receipt Confirmed — Transfer Completed',
+        receive: 'Receipt Confirmed — Transfer Posted',
         cancel: 'Transfer Cancelled',
       };
       const flash = buildFlash(titles[action], res, entry);
@@ -1001,10 +1112,83 @@ export function ProjectTransferPanel({
         'success',
         `${entry.transferNumber}: ${titles[action]}${flash.syncStatus === 'synced' ? ' (Synced to sheet)' : flash.syncStatus === 'failed' ? ' (Saved locally; sheet sync failed)' : ' (Saved locally; sheet sync pending)'}.`,
       );
+      return true;
     } catch (err) {
-      onNotify('error', (err as Error).message);
+      const msg = (err as Error).message;
+      if (action === 'post') setPostingPreviewError(msg);
+      onNotify('error', msg);
+      return false;
     } finally {
       setActionBusyKey(null);
+    }
+  };
+
+  const openRowPostingPreview = (entry: InterProjectTransferEntry) => {
+    const clientRequestId = makeTransferClientRequestId('TRF-POST');
+    const avail = getSourceAvailable(
+      entry.sourceProjectId,
+      entry.itemId,
+      entry.variantId || '',
+      entry.sourceLocationId || '',
+    );
+    pendingTransferPostRef.current = {
+      kind: 'row',
+      clientRequestId,
+      entry,
+    };
+    setPostingPreviewError(null);
+    setPostingPreview({
+      mode: 'transfer',
+      clientRequestId,
+      title: 'Stock Transfer Slip',
+      transferNumbersLabel: entry.transferNumber,
+      transferDate: entry.transferDate || todayIso(),
+      sourceProjectId: entry.sourceProjectId,
+      sourceProjectName: projectNameById.get(entry.sourceProjectId) || entry.sourceProjectName || entry.sourceProjectId,
+      sourceLocation:
+        getLocationDisplay(entry.sourceLocationId, entry.sourceLocationName) ||
+        UNSPECIFIED_LOCATION_LABEL,
+      destinationProjectId: entry.destinationProjectId,
+      destinationProjectName:
+        projectNameById.get(entry.destinationProjectId) ||
+        entry.destinationProjectName ||
+        entry.destinationProjectId,
+      destinationLocation:
+        getLocationDisplay(entry.destinationLocationId, entry.destinationLocationName) ||
+        UNSPECIFIED_LOCATION_LABEL,
+      remarks: entry.remarks || '',
+      postedByName: currentUser?.userName || 'Operator',
+      postedByEmail: currentUser?.email || '',
+      postingDateTime: formatTransferPostingNow(),
+      lines: [
+        {
+          transferNumber: entry.transferNumber,
+          itemName: entry.itemName,
+          itemCode: entry.itemCode,
+          variantSku: entry.variantSku,
+          availableQty: avail,
+          transferQuantity: Number(entry.transferQuantity) || 0,
+          unit: entry.unit || 'Nos',
+        },
+      ],
+    });
+  };
+
+  const handleConfirmTransferPostingPreview = async () => {
+    const pending = pendingTransferPostRef.current;
+    if (!pending) return;
+    let ok = false;
+    if (pending.kind === 'create') {
+      ok = await executeTransferCreate(pending.batchLines, true, pending.clientRequestId);
+    } else {
+      ok = await runWorkflowAction(pending.entry, 'post', {
+        clientRequestId: pending.clientRequestId,
+      });
+    }
+    if (ok) {
+      pendingTransferPostRef.current = null;
+      setPostingPreview(null);
+      setPostingPreviewError(null);
     }
   };
 
@@ -1328,7 +1512,7 @@ export function ProjectTransferPanel({
       </div>
 
       {/* Summary KPI Strip */}
-      <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-6">
+      <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
         <button
           type="button"
           onClick={() => toggleStatusCard('')}
@@ -1340,6 +1524,25 @@ export function ProjectTransferPanel({
         >
           <p className="text-[11px] font-medium text-slate-500">Total Transfers</p>
           <p className="mt-1 text-xl font-bold tabular-nums text-slate-900">{metrics.total}</p>
+        </button>
+        <button
+          type="button"
+          onClick={() => toggleStatusCard('Received / Completed')}
+          className={`rounded-xl border bg-white p-3.5 text-left transition-colors ${
+            statusFilter === 'Received / Completed'
+              ? 'border-emerald-600 ring-1 ring-emerald-600/20'
+              : 'border-slate-200/90 hover:border-slate-300'
+          }`}
+        >
+          <p className="text-[11px] font-medium text-emerald-700">Posted</p>
+          <div className="mt-1 flex items-baseline justify-between gap-2">
+            <span className="text-xl font-bold tabular-nums text-emerald-900">
+              {metrics.completedCount}
+            </span>
+            <span className="text-[11px] font-semibold tabular-nums text-emerald-700">
+              {formatQty(metrics.completedQty)} qty
+            </span>
+          </div>
         </button>
         <button
           type="button"
@@ -1355,32 +1558,6 @@ export function ProjectTransferPanel({
         </button>
         <button
           type="button"
-          onClick={() => toggleStatusCard('Pending Approval')}
-          className={`rounded-xl border bg-white p-3.5 text-left transition-colors ${
-            statusFilter === 'Pending Approval'
-              ? 'border-amber-500 ring-1 ring-amber-500/20'
-              : 'border-slate-200/90 hover:border-slate-300'
-          }`}
-        >
-          <p className="text-[11px] font-medium text-amber-700">Pending Approval</p>
-          <p className="mt-1 text-xl font-bold tabular-nums text-amber-800">
-            {metrics.pendingApproval}
-          </p>
-        </button>
-        <button
-          type="button"
-          onClick={() => toggleStatusCard('Approved')}
-          className={`rounded-xl border bg-white p-3.5 text-left transition-colors ${
-            statusFilter === 'Approved'
-              ? 'border-[#1E3A8A] ring-1 ring-[#1E3A8A]/20'
-              : 'border-slate-200/90 hover:border-slate-300'
-          }`}
-        >
-          <p className="text-[11px] font-medium text-[#1E3A8A]">Approved</p>
-          <p className="mt-1 text-xl font-bold tabular-nums text-[#0B2E59]">{metrics.approved}</p>
-        </button>
-        <button
-          type="button"
           onClick={() => toggleStatusCard('Dispatched / In Transit')}
           data-testid="kpi-in-transit"
           className={`rounded-xl border bg-white p-3.5 text-left transition-colors ${
@@ -1391,32 +1568,13 @@ export function ProjectTransferPanel({
                 : 'border-slate-200/90 hover:border-slate-300'
           }`}
         >
-          <p className="text-[11px] font-medium text-indigo-700">In Transit</p>
+          <p className="text-[11px] font-medium text-indigo-700">In Transit (Legacy)</p>
           <div className="mt-1 flex items-baseline justify-between gap-2">
             <span className="text-xl font-bold tabular-nums text-indigo-900">
               {metrics.inTransitCount}
             </span>
             <span className="text-[11px] font-semibold tabular-nums text-indigo-700">
               {formatQty(metrics.inTransitQty)} qty
-            </span>
-          </div>
-        </button>
-        <button
-          type="button"
-          onClick={() => toggleStatusCard('Received / Completed')}
-          className={`rounded-xl border bg-white p-3.5 text-left transition-colors ${
-            statusFilter === 'Received / Completed'
-              ? 'border-emerald-600 ring-1 ring-emerald-600/20'
-              : 'border-slate-200/90 hover:border-slate-300'
-          }`}
-        >
-          <p className="text-[11px] font-medium text-emerald-700">Received / Completed</p>
-          <div className="mt-1 flex items-baseline justify-between gap-2">
-            <span className="text-xl font-bold tabular-nums text-emerald-900">
-              {metrics.completedCount}
-            </span>
-            <span className="text-[11px] font-semibold tabular-nums text-emerald-700">
-              {formatQty(metrics.completedQty)} qty
             </span>
           </div>
         </button>
@@ -1472,7 +1630,9 @@ export function ProjectTransferPanel({
                     {formatQty(flashConfirmation.quantity)} {flashConfirmation.unit}
                   </span>
                   <span className="mx-1.5 text-slate-300">·</span>
-                  <span className="font-medium text-slate-900">{flashConfirmation.status}</span>
+                  <span className="font-medium text-slate-900">
+                    {formatTransferDisplayStatus(flashConfirmation.status)}
+                  </span>
                 </div>
                 <div className="flex flex-wrap items-start content-start gap-1.5 lg:col-span-3 lg:justify-end">
                   <span className="rounded bg-emerald-100 px-1.5 py-0.5 text-[11px] font-semibold text-emerald-800 whitespace-nowrap">
@@ -1545,8 +1705,8 @@ export function ProjectTransferPanel({
             <div>
               <h2 className="text-base font-bold text-[#0B2E59]">Project Stock Transfer Form</h2>
               <p className="text-xs text-slate-500">
-                Source stock decreases on dispatch confirmation · Destination stock increases on
-                receipt confirmation · Consolidated stock remains unchanged
+                Source stock decreases and destination stock increases immediately on Submit ·
+                Consolidated stock remains unchanged
               </p>
             </div>
             {isFormDirty && (
@@ -1849,10 +2009,10 @@ export function ProjectTransferPanel({
               <Send className="h-3.5 w-3.5 text-[#F5B800]" />
               <span>
                 {saving
-                  ? 'Submitting...'
+                  ? 'Posting...'
                   : lines.length > 1
-                    ? `Submit for Approval (${lines.length})`
-                    : 'Submit for Approval'}
+                    ? `Confirm Stock Transfer (${lines.length})`
+                    : 'Confirm Stock Transfer'}
               </span>
             </button>
           </div>
@@ -1868,7 +2028,7 @@ export function ProjectTransferPanel({
             </h2>
             <p className="text-xs text-slate-500">
               Showing {filteredRows.length} of {transfers.length} transfer record(s) · Workflow:
-              Draft → Pending Approval → Approved → Dispatched / In Transit → Received / Completed
+              Confirm Stock Transfer → Print Preview → Submit → Directly Posted
             </p>
           </div>
 
@@ -1887,7 +2047,7 @@ export function ProjectTransferPanel({
                 { value: '', label: 'All Statuses' },
                 ...ALL_STATUSES.map((st) => ({
                   value: st,
-                  label: st,
+                  label: st === 'Received / Completed' ? 'Posted' : st,
                 })),
               ]}
             />
@@ -2132,7 +2292,7 @@ export function ProjectTransferPanel({
                         <span
                           className={`inline-flex items-center rounded-md border px-2 py-0.5 text-[11px] font-semibold ${statusBadgeClass(status)}`}
                         >
-                          {status}
+                          {formatTransferDisplayStatus(status)}
                         </span>
                         {reasonText && (
                           <span
@@ -2144,18 +2304,19 @@ export function ProjectTransferPanel({
                         )}
                       </td>
 
-                      <td className="py-3 pr-3 text-[11px] text-slate-600 whitespace-nowrap">
+                      <td
+                        className="py-3 pr-3 text-[11px] text-slate-600 whitespace-nowrap"
+                        title={row.postedByEmail || row.createdByEmail || undefined}
+                      >
                         <div>
-                          <span className="text-slate-400">Disp:</span> {row.dispatchedBy || '—'}
+                          <span className="text-slate-400">Posted:</span>{' '}
+                          {status === 'Received / Completed'
+                            ? row.postedBy || row.receivedBy || row.dispatchedBy || row.createdBy || '—'
+                            : '—'}
                         </div>
                         <div>
-                          <span className="text-slate-400">Recv:</span> {row.receivedBy || '—'}
+                          <span className="text-slate-400">By:</span> {row.createdBy || '—'}
                         </div>
-                        {row.approvedBy && (
-                          <div>
-                            <span className="text-slate-400">Appr:</span> {row.approvedBy}
-                          </div>
-                        )}
                       </td>
 
                       <td className="py-3 pr-3 whitespace-nowrap">
@@ -2213,66 +2374,25 @@ export function ProjectTransferPanel({
 
                       <td className="py-3 text-right align-top whitespace-nowrap">
                         <div className="flex flex-col items-end gap-1">
-                          {((status === 'Draft' &&
-                            canRolePerformTransferAction(userRole, 'submit')) ||
-                            (status === 'Pending Approval' && canApprove) ||
-                            (status === 'Approved' &&
-                              canRolePerformTransferAction(userRole, 'dispatch')) ||
+                          {(((status === 'Draft' ||
+                            status === 'Pending Approval' ||
+                            status === 'Approved') &&
+                            canRolePerformTransferAction(userRole, 'post')) ||
                             (status === 'Dispatched / In Transit' &&
                               canRolePerformTransferAction(userRole, 'receive'))) && (
                             <div className="inline-flex flex-nowrap items-center justify-end gap-1">
-                              {status === 'Draft' &&
-                                canRolePerformTransferAction(userRole, 'submit') && (
+                              {(status === 'Draft' ||
+                                status === 'Pending Approval' ||
+                                status === 'Approved') &&
+                                canRolePerformTransferAction(userRole, 'post') && (
                                   <button
                                     type="button"
                                     disabled={isBusy}
-                                    onClick={() => runWorkflowAction(row, 'submit')}
-                                    className="rounded-md bg-[#0B2E59] px-2 py-1 text-[11px] font-semibold text-white hover:bg-[#12417A] disabled:opacity-50"
+                                    onClick={() => openRowPostingPreview(row)}
+                                    className="inline-flex items-center gap-1 rounded-md bg-[#0B2E59] px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-[#12417A] disabled:opacity-50"
                                   >
-                                    Submit
-                                  </button>
-                                )}
-
-                              {status === 'Pending Approval' && canApprove && (
-                                <>
-                                  <button
-                                    type="button"
-                                    disabled={isBusy}
-                                    onClick={() => runWorkflowAction(row, 'approve')}
-                                    className="rounded-md bg-emerald-700 px-2 py-1 text-[11px] font-semibold text-white hover:bg-emerald-800 disabled:opacity-50"
-                                  >
-                                    Approve
-                                  </button>
-                                  <button
-                                    type="button"
-                                    disabled={isBusy}
-                                    onClick={() =>
-                                      setReasonModal({ entry: row, action: 'reject', reason: '' })
-                                    }
-                                    className="rounded-md border border-red-300 bg-white px-2 py-1 text-[11px] font-semibold text-red-700 hover:bg-red-50 disabled:opacity-50"
-                                  >
-                                    Reject
-                                  </button>
-                                </>
-                              )}
-
-                              {status === 'Approved' &&
-                                canRolePerformTransferAction(userRole, 'dispatch') && (
-                                  <button
-                                    type="button"
-                                    disabled={isBusy}
-                                    onClick={() =>
-                                      setDispatchModal({
-                                        entry: row,
-                                        dispatchedBy: row.dispatchedBy || '',
-                                        dispatchDate: todayIso(),
-                                        remarks: row.remarks || '',
-                                      })
-                                    }
-                                    className="inline-flex items-center gap-1 rounded-md bg-indigo-700 px-2 py-1 text-[11px] font-semibold text-white hover:bg-indigo-800 disabled:opacity-50"
-                                  >
-                                    <Truck className="h-3 w-3" />
-                                    Dispatch
+                                    <Send className="h-3 w-3 text-[#F5B800]" />
+                                    Confirm &amp; Post
                                   </button>
                                 )}
 
@@ -2397,8 +2517,8 @@ export function ProjectTransferPanel({
                   Edit Transfer {editTarget.transferNumber}
                 </h3>
                 <p className="text-xs text-slate-500">
-                  Current status: {editTarget.status} · Only Draft and Pending Approval transfers
-                  can be edited
+                  Current status: {formatTransferDisplayStatus(editTarget.status)} · Only unposted
+                  Draft transfers can be edited
                 </p>
               </div>
               <button
@@ -2623,124 +2743,6 @@ export function ProjectTransferPanel({
         </div>
       )}
 
-      {/* Dispatch Confirmation Modal */}
-      {dispatchModal && (
-        <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4"
-          onClick={() => setDispatchModal(null)}
-        >
-          <div
-            role="dialog"
-            aria-modal="true"
-            aria-labelledby="dispatch-transfer-title"
-            onClick={(e) => e.stopPropagation()}
-            className="w-full max-w-md rounded-2xl border border-slate-200 bg-white p-5 shadow-xl space-y-4"
-          >
-            <div className="flex items-start justify-between gap-2">
-              <div>
-                <h3 id="dispatch-transfer-title" className="text-base font-bold text-[#0B2E59]">
-                  Confirm Dispatch · {dispatchModal.entry.transferNumber}
-                </h3>
-                <p className="mt-1 text-xs text-slate-600">
-                  Source Project stock will decrease by{' '}
-                  <strong>
-                    {formatQty(dispatchModal.entry.transferQuantity)} {dispatchModal.entry.unit}
-                  </strong>{' '}
-                  and move to <strong>In-Transit</strong> until Destination Project receipt is
-                  confirmed.
-                </p>
-              </div>
-              <button
-                type="button"
-                onClick={() => setDispatchModal(null)}
-                aria-label="Close dispatch dialog"
-                className="rounded p-1 text-slate-500 hover:bg-slate-100"
-              >
-                <X className="h-4 w-4" />
-              </button>
-            </div>
-
-            <div className="space-y-3">
-              <div>
-                <label htmlFor="disp-by-input" className="mb-1 block text-xs font-medium text-slate-700">
-                  Dispatched By
-                </label>
-                <input
-                  id="disp-by-input"
-                  type="text"
-                  list="transfer-employees-datalist"
-                  value={dispatchModal.dispatchedBy}
-                  onChange={(e) =>
-                    setDispatchModal((prev) =>
-                      prev ? { ...prev, dispatchedBy: e.target.value } : prev,
-                    )
-                  }
-                  placeholder="Leave blank to record your name"
-                  className="h-9 w-full rounded-lg border border-slate-300 px-3 text-xs"
-                />
-              </div>
-              <div>
-                <label htmlFor="disp-date-input" className="mb-1 block text-xs font-medium text-slate-700">
-                  Dispatch Date
-                </label>
-                <input
-                  id="disp-date-input"
-                  type="date"
-                  value={dispatchModal.dispatchDate}
-                  onChange={(e) =>
-                    setDispatchModal((prev) =>
-                      prev ? { ...prev, dispatchDate: e.target.value } : prev,
-                    )
-                  }
-                  className="h-9 w-full rounded-lg border border-slate-300 px-3 text-xs"
-                />
-              </div>
-              <div>
-                <label htmlFor="disp-remarks-input" className="mb-1 block text-xs font-medium text-slate-700">
-                  Remarks (optional)
-                </label>
-                <input
-                  id="disp-remarks-input"
-                  type="text"
-                  value={dispatchModal.remarks}
-                  onChange={(e) =>
-                    setDispatchModal((prev) => (prev ? { ...prev, remarks: e.target.value } : prev))
-                  }
-                  placeholder="Courier / vehicle / dispatch note"
-                  className="h-9 w-full rounded-lg border border-slate-300 px-3 text-xs"
-                />
-              </div>
-            </div>
-
-            <div className="flex justify-end gap-2 border-t border-slate-100 pt-3">
-              <button
-                type="button"
-                onClick={() => setDispatchModal(null)}
-                className="h-9 rounded-lg border border-slate-300 px-4 text-xs font-medium text-slate-700 hover:bg-slate-50"
-              >
-                Cancel
-              </button>
-              <button
-                type="button"
-                onClick={async () => {
-                  const data = dispatchModal;
-                  setDispatchModal(null);
-                  await runWorkflowAction(data.entry, 'dispatch', {
-                    dispatchedBy: data.dispatchedBy.trim(),
-                    dispatchDate: data.dispatchDate,
-                    remarks: data.remarks.trim(),
-                  });
-                }}
-                className="inline-flex h-9 items-center gap-1.5 rounded-lg bg-indigo-700 px-4 text-xs font-semibold text-white hover:bg-indigo-800"
-              >
-                <Truck className="h-3.5 w-3.5" />
-                Confirm Dispatch
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
-
       {/* Receipt Confirmation Modal */}
       {receiveModal && (
         <div
@@ -2879,11 +2881,10 @@ export function ProjectTransferPanel({
             className="w-full max-w-md rounded-2xl border border-slate-200 bg-white p-5 shadow-xl space-y-4"
           >
             <h3 id="reason-transfer-title" className="text-base font-bold text-[#0B2E59]">
-              {reasonModal.action === 'reject' ? 'Reject' : 'Cancel'} Transfer{' '}
-              {reasonModal.entry.transferNumber}
+              Cancel Transfer {reasonModal.entry.transferNumber}
             </h3>
             <p className="text-xs text-slate-600">
-              This transfer has not been dispatched, so neither Source nor Destination stock will
+              This transfer has not been posted, so neither Source nor Destination stock will
               change. This action is logged in the audit trail.
             </p>
             <div>
@@ -2897,7 +2898,7 @@ export function ProjectTransferPanel({
                 onChange={(e) =>
                   setReasonModal((prev) => (prev ? { ...prev, reason: e.target.value } : prev))
                 }
-                placeholder={`Enter reason for ${reasonModal.action === 'reject' ? 'rejection' : 'cancellation'}...`}
+                placeholder="Enter reason for cancellation..."
                 className="w-full rounded-lg border border-slate-300 p-2.5 text-xs focus:border-[#2563EB] focus:outline-none"
               />
             </div>
@@ -2920,7 +2921,7 @@ export function ProjectTransferPanel({
                 }}
                 className="h-9 rounded-lg bg-red-600 px-4 text-xs font-semibold text-white hover:bg-red-700"
               >
-                Confirm {reasonModal.action === 'reject' ? 'Reject' : 'Cancel'}
+                Confirm Cancel
               </button>
             </div>
           </div>
@@ -3019,7 +3020,7 @@ export function ProjectTransferPanel({
               <div>
                 <span className="text-slate-500">Status:</span>{' '}
                 <span className="font-semibold text-slate-900">
-                  {normalizeTransferStatus(historyTarget.status)}
+                  {formatTransferDisplayStatus(normalizeTransferStatus(historyTarget.status))}
                 </span>
               </div>
               <div>
@@ -3038,29 +3039,38 @@ export function ProjectTransferPanel({
                 <div className="rounded-lg border border-slate-200 p-2.5">
                   <span className="text-[11px] text-slate-500">Created</span>
                   <p className="font-medium text-slate-900">{historyTarget.createdBy || '—'}</p>
+                  {historyTarget.createdByEmail && (
+                    <p className="truncate text-[11px] text-slate-500">{historyTarget.createdByEmail}</p>
+                  )}
                   <p className="text-[11px] text-slate-500">
                     {formatTimestamp(historyTarget.createdAt)}
                   </p>
                 </div>
                 <div className="rounded-lg border border-slate-200 p-2.5">
-                  <span className="text-[11px] text-slate-500">Approved</span>
-                  <p className="font-medium text-slate-900">{historyTarget.approvedBy || '—'}</p>
-                  <p className="text-[11px] text-slate-500">
-                    {formatTimestamp(historyTarget.approvalDate)}
+                  <span className="text-[11px] text-slate-500">Posted</span>
+                  <p className="font-medium text-slate-900">
+                    {normalizeTransferStatus(historyTarget.status) === 'Received / Completed'
+                      ? historyTarget.postedBy ||
+                        historyTarget.receivedBy ||
+                        historyTarget.dispatchedBy ||
+                        historyTarget.approvedBy ||
+                        '—'
+                      : '—'}
                   </p>
-                </div>
-                <div className="rounded-lg border border-slate-200 p-2.5">
-                  <span className="text-[11px] text-slate-500">Dispatched</span>
-                  <p className="font-medium text-slate-900">{historyTarget.dispatchedBy || '—'}</p>
+                  {normalizeTransferStatus(historyTarget.status) === 'Received / Completed' &&
+                    historyTarget.postedByEmail && (
+                      <p className="truncate text-[11px] text-slate-500">
+                        {historyTarget.postedByEmail}
+                      </p>
+                    )}
                   <p className="text-[11px] text-slate-500">
-                    {formatTimestamp(historyTarget.dispatchDate)}
-                  </p>
-                </div>
-                <div className="rounded-lg border border-slate-200 p-2.5">
-                  <span className="text-[11px] text-slate-500">Received</span>
-                  <p className="font-medium text-slate-900">{historyTarget.receivedBy || '—'}</p>
-                  <p className="text-[11px] text-slate-500">
-                    {formatTimestamp(historyTarget.receivedDate)}
+                    {normalizeTransferStatus(historyTarget.status) === 'Received / Completed'
+                      ? formatTimestamp(
+                          historyTarget.postedAt ||
+                            historyTarget.receivedDate ||
+                            historyTarget.dispatchDate,
+                        )
+                      : '—'}
                   </p>
                 </div>
                 {(historyTarget.rejectedBy || historyTarget.cancelledBy) && (
@@ -3134,6 +3144,18 @@ export function ProjectTransferPanel({
           </div>
         </div>
       )}
+      <TransactionPrintPreviewModal
+        data={postingPreview}
+        submitting={saving || actionBusyKey !== null}
+        error={postingPreviewError}
+        onBack={() => {
+          if (saving || actionBusyKey !== null) return;
+          pendingTransferPostRef.current = null;
+          setPostingPreview(null);
+          setPostingPreviewError(null);
+        }}
+        onSubmit={handleConfirmTransferPostingPreview}
+      />
     </div>
   );
 }

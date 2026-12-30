@@ -1303,18 +1303,17 @@ function doPost(e) {
         );
       case 'outwardAction': {
         requireModulePermission_(user, 'outwards', 'write');
-        const outActName = String((payload.data && payload.data.action) || '').toLowerCase();
-        if (outActName === 'approve' || outActName === 'reject') {
-          requireRole_(user, ['Admin', 'Store Manager']);
-        } else {
-          requireRole_(user, ['Admin', 'Store Manager', 'Store Officer']);
-        }
+        requireRole_(user, ['Admin', 'Store Manager', 'Store Officer']);
         const existingOutAct = readOutwardsStock_(ss).find(function (r) { return r.issueNumber === payload.issueNumber; });
         if (existingOutAct) assertPayloadLocationAllowed_(user, existingOutAct.locationId, existingOutAct.locationName, ss);
-        return jsonResponse_({
-          ok: true,
-          data: handleOutwardAction_(ss, payload.issueNumber, payload.data, user),
-        });
+        return jsonResponse_(
+          executeIdempotentWrite_('outwardAction', user, payload, function () {
+            return {
+              ok: true,
+              data: handleOutwardAction_(ss, payload.issueNumber, payload.data, user),
+            };
+          })
+        );
       }
       case 'updateOutward': {
         requireModulePermission_(user, 'outwards', 'write');
@@ -1376,12 +1375,7 @@ function doPost(e) {
         );
       case 'transferAction': {
         requireModulePermission_(user, 'transfers', 'write');
-        const trfActName = String((payload.data && payload.data.action) || '').toLowerCase();
-        if (trfActName === 'approve' || trfActName === 'reject') {
-          requireRole_(user, ['Admin', 'Store Manager']);
-        } else {
-          requireRole_(user, ['Admin', 'Store Manager', 'Store Officer']);
-        }
+        requireRole_(user, ['Admin', 'Store Manager', 'Store Officer']);
         const existingTrfAct = readInterProjectTransfers_(ss).find(function (t) { return t.transferNumber === payload.transferNumber; });
         if (existingTrfAct && !isGlobalLocationAccess_(user)) {
           const locsTA = readLocations_(ss);
@@ -1391,10 +1385,14 @@ function doPost(e) {
             throw new Error('Access denied. Your account is restricted to its assigned Location.');
           }
         }
-        return jsonResponse_({
-          ok: true,
-          data: handleTransferAction_(ss, payload.transferNumber, payload.data, user),
-        });
+        return jsonResponse_(
+          executeIdempotentWrite_('transferAction', user, payload, function () {
+            return {
+              ok: true,
+              data: handleTransferAction_(ss, payload.transferNumber, payload.data, user),
+            };
+          })
+        );
       }
       case 'updateTransfer': {
         requireModulePermission_(user, 'transfers', 'write');
@@ -4329,13 +4327,12 @@ function createOutward_(ss, data, user) {
   const emp = db.employees.find(function (e) { return e.employeeId === data.employeeId; });
   if (!emp) throw new Error('Selected employee not found.');
 
-  const canDirectDispatch = user.role === 'Administrator' || user.role === 'Approver';
   const hasAnyAllocations = data.lines.some(function (l) {
     return l && Array.isArray(l.transferAllocations) && l.transferAllocations.length > 0;
   });
-  const shouldDispatch = Boolean(data.confirmDispatchNow) && canDirectDispatch;
+  const shouldDispatch = Boolean(data.confirmDispatchNow);
   if (shouldDispatch && hasAnyAllocations) {
-    throw new Error('Cannot dispatch immediately while inter-project stock transfers are attached. Submit as Pending Requisition first.');
+    throw new Error('Save the requisition with shortage transfers first, or post the transfer before issuing.');
   }
   const existingOutwards = db.outwardsStock.slice();
   const existingIssueNos = existingOutwards.map(function (o) { return o.issueNumber; });
@@ -4505,17 +4502,21 @@ function createOutward_(ss, data, user) {
           sourceAvailableQty: srcStock.closingStock,
           transferQuantity: Number(tQty.toFixed(4)),
           unit: item.unit,
-          status: 'Pending Approval',
-          dispatchedBy: '',
-          dispatchDate: '',
-          receivedBy: emp.employeeName,
-          receivedDate: '',
-          approvedBy: '',
-          approvalDate: '',
+          status: 'Received / Completed',
+          dispatchedBy: user.userName,
+          dispatchDate: trfDate,
+          receivedBy: user.userName,
+          receivedDate: trfDate,
+          approvedBy: user.userName,
+          approvalDate: trfDate,
+          postedBy: user.userName,
+          postedByEmail: user.email || '',
+          postedAt: now,
           documentLink: explicitDocLink,
-          remarks: String(rawAlloc.remarks || '').trim() || ('Auto-created for outward issue ' + issueNumber + ' (shortage fulfilment)'),
+          remarks: String(rawAlloc.remarks || '').trim() || ('Auto-posted for outward issue ' + issueNumber + ' (shortage fulfilment)'),
           statusReason: '',
           createdBy: user.userName,
+          createdByEmail: user.email || '',
           createdAt: now,
           relatedIssueNumber: issueNumber,
           sheetSyncStatus: 'synced',
@@ -4556,6 +4557,10 @@ function createOutward_(ss, data, user) {
       documentLink: explicitDocLink,
       enteredBy: user.userName,
       entryTimestamp: now,
+      createdByEmail: user.email || '',
+      postedBy: shouldDispatch ? user.userName : '',
+      postedByEmail: shouldDispatch ? (user.email || '') : '',
+      postedAt: shouldDispatch ? now : '',
       remarks: line.remarks || data.remarks || '',
       modifiedBy: '',
       modificationTime: '',
@@ -4570,15 +4575,16 @@ function createOutward_(ss, data, user) {
   ensureMissingSheetHeaders_(sh, SHEET_HEADERS['Outwards Stock']);
   appendRowsByHeaders_(sh, SHEET_HEADERS['Outwards Stock'], rowsToInsert);
   const transferNumbers = createdTransfers.map(function (t) { return t.transferNumber; });
+  const actorTag = user.userName + (user.email ? ' <' + user.email + '>' : '');
   if (transferRowsToInsert.length > 0) {
     const trfSh = ensureInterProjectTransfersSheet_(ss);
     appendRowsByHeaders_(trfSh, SHEET_HEADERS['Inter-Project Transfers'], transferRowsToInsert);
     createdTransfers.forEach(function (t) {
-      appendAudit_(ss, user, 'CREATE_TRANSFER', 'InterProjectTransfer', t.transferNumber, 'Auto-created for ' + t.relatedIssueNumber + ': ' + t.transferQuantity + ' ' + t.unit + ' from ' + t.sourceProjectId + ' to ' + t.destinationProjectId);
+      appendAudit_(ss, user, 'POST_TRANSFER', 'InterProjectTransfer', t.transferNumber, 'Auto-posted (Posted) for ' + t.relatedIssueNumber + ': ' + t.transferQuantity + ' ' + t.unit + ' from ' + t.sourceProjectId + ' to ' + t.destinationProjectId + ' · By: ' + actorTag);
     });
   }
-  appendAudit_(ss, user, shouldDispatch ? 'DISPATCH_MATERIAL' : 'CREATE_REQUISITION_DRAFT', 'OutwardsStock', firstIssueNumber, 'Created ' + rowsToInsert.length + ' line(s) (' + batchReqNo + ')' + (transferNumbers.length ? ' · Linked transfers: ' + transferNumbers.join(', ') : ''));
-  if (shouldDispatch) {
+  appendAudit_(ss, user, shouldDispatch ? 'POST_MATERIAL_ISSUE' : 'CREATE_REQUISITION_DRAFT', 'OutwardsStock', firstIssueNumber, (shouldDispatch ? 'Posted ' : 'Draft ') + rowsToInsert.length + ' line(s) (' + batchReqNo + ' / ' + issueNumbers.join(', ') + ') · Status: ' + (shouldDispatch ? 'Posted' : 'Draft') + ' · By: ' + actorTag + (transferNumbers.length ? ' · Linked transfers: ' + transferNumbers.join(', ') : ''));
+  if (shouldDispatch || transferRowsToInsert.length > 0) {
     refreshStockSummarySheet_(ss);
   }
   return {
@@ -4603,12 +4609,16 @@ function handleOutwardAction_(ss, issueNumber, data, user) {
     if (String(pickField_(objs[i], ['Issue Number'])) === String(issueNumber)) {
       const existing = outwards.find(function (r) { return String(r.issueNumber) === String(issueNumber); });
       if (!existing) continue;
-      const act = data.action;
-      if ((act === 'approve' || act === 'reject') && user.role !== 'Approver' && user.role !== 'Administrator') {
-        throw new Error('Only Approvers or Administrators can approve/reject requisitions.');
+      const act = String(data.action || '').trim().toLowerCase();
+      if (act === 'approve' || act === 'reject') {
+        throw new Error('Approval workflow has been removed. Use direct posting (Print Preview → Submit) instead.');
       }
-      if (act === 'cancel' && existing.dispatchStatus === 'Dispatched' && user.role !== 'Administrator') {
-        throw new Error('Only Administrators can cancel a dispatched issue.');
+      const isPostAct = act === 'post' || act === 'dispatch';
+      if (!isPostAct && act !== 'cancel') {
+        throw new Error('Unsupported outward action: ' + act);
+      }
+      if (act === 'cancel' && existing.dispatchStatus === 'Dispatched' && user.role !== 'Administrator' && user.role !== 'Admin') {
+        throw new Error('Only Administrators can cancel a posted issue.');
       }
 
       const patch = {};
@@ -4621,25 +4631,14 @@ function handleOutwardAction_(ss, issueNumber, data, user) {
       }
       const issQty = data.issuedQuantity !== undefined ? Number(data.issuedQuantity) : existing.issuedQuantity;
       const reqQty = existing.requiredQuantity;
-      let shortfallNote = '';
+      const now = new Date().toISOString();
 
-      if (act === 'approve') {
-        patch['Approved By'] = user.userName;
-        patch['Approval Status'] = 'Approved';
-      } else if (act === 'reject') {
-        patch['Approved By'] = user.userName;
-        patch['Approval Status'] = 'Rejected';
-        patch['Dispatch Status'] = 'Cancelled';
-      } else if (act === 'dispatch') {
-        if (existing.approvalStatus === 'Rejected') throw new Error('Cannot dispatch a rejected requisition.');
-        if (existing.dispatchStatus === 'Dispatched') throw new Error('Issue ' + existing.issueNumber + ' is already Dispatched.');
-        if (existing.approvalStatus === 'Pending') {
-          if (user.role === 'Approver' || user.role === 'Administrator') {
-            patch['Approved By'] = user.userName;
-            patch['Approval Status'] = 'Approved';
-          } else {
-            throw new Error('Requisition must be approved before dispatch.');
-          }
+      if (isPostAct) {
+        if (existing.approvalStatus === 'Rejected' || existing.dispatchStatus === 'Cancelled') {
+          throw new Error('Cannot post a cancelled/rejected issue.');
+        }
+        if (existing.dispatchStatus === 'Dispatched') {
+          throw new Error('Issue ' + existing.issueNumber + ' is already Posted.');
         }
         const stock = calculateProjectLocationItemBalanceGas_(existing.projectId, existing.locationId || existing.locationName || '', existing.itemId, db, existing.variantId || '');
         if (issQty > reqQty) throw new Error('Issued quantity cannot exceed required quantity.');
@@ -4649,7 +4648,9 @@ function handleOutwardAction_(ss, issueNumber, data, user) {
             '. Use "Select Stock from Other Projects" to transfer the shortage first.'
           );
         }
-        const dispatchDate = data.dispatchDate || new Date().toISOString().slice(0, 10);
+        const dispatchDate = data.dispatchDate || now.slice(0, 10);
+        patch['Approved By'] = user.userName;
+        patch['Approval Status'] = 'Approved';
         patch['Dispatch Status'] = 'Dispatched';
         patch['Issue Date / Dispatch Date'] = dispatchDate;
         patch['Dispatch Date'] = dispatchDate;
@@ -4660,14 +4661,22 @@ function handleOutwardAction_(ss, issueNumber, data, user) {
 
       if (data.remarks !== undefined) patch['Remarks'] = data.remarks;
       patch['Modified By'] = user.userName;
-      patch['Modification Time'] = new Date().toISOString();
+      patch['Modification Time'] = now;
       patchRowByHeaders_(sh, objs[i]._rowNumber, SHEET_HEADERS['Outwards Stock'], patch);
 
-      appendAudit_(ss, user, 'OUTWARD_' + String(act).toUpperCase(), 'OutwardsStock', issueNumber, act + ' qty: ' + issQty + shortfallNote);
-      if (act === 'dispatch' || act === 'cancel' || act === 'reject') {
+      const actorTag = user.userName + (user.email ? ' <' + user.email + '>' : '');
+      appendAudit_(ss, user, isPostAct ? 'POST_MATERIAL_ISSUE' : 'OUTWARD_CANCEL', 'OutwardsStock', issueNumber, (isPostAct ? 'Posted' : 'Cancelled') + ' qty: ' + issQty + ' · Status: ' + (isPostAct ? 'Posted' : 'Cancelled') + ' · By: ' + actorTag);
+      if (isPostAct || act === 'cancel') {
         refreshStockSummarySheet_(ss);
       }
-      return { issueNumber: issueNumber, action: act };
+      return {
+        issueNumber: issueNumber,
+        action: isPostAct ? 'post' : act,
+        status: isPostAct ? 'Posted' : 'Cancelled',
+        postedBy: isPostAct ? user.userName : '',
+        postedByEmail: isPostAct ? (user.email || '') : '',
+        postedAt: isPostAct ? now : '',
+      };
     }
   }
   throw new Error('Outward issue not found.');
@@ -4924,7 +4933,8 @@ function createTransfer_(ss, data, user) {
 
   const safeDocLink = sanitizeTransferDocLinkGas_(data.documentLink || '');
   const now = new Date().toISOString();
-  const status = data.submitForApproval ? 'Pending Approval' : 'Draft';
+  const postNow = Boolean(data.postNow) || Boolean(data.submitForApproval);
+  const status = postNow ? 'Received / Completed' : 'Draft';
   const dispatchedBy = String(data.dispatchedBy || '').trim();
   const receivedBy = String(data.receivedBy || '').trim();
   const headerRemarks = String(data.remarks || '').trim();
@@ -5009,16 +5019,20 @@ function createTransfer_(ss, data, user) {
       transferQuantity: Number(qty.toFixed(4)),
       unit: item.unit,
       status: status,
-      dispatchedBy: dispatchedBy,
-      dispatchDate: '',
-      receivedBy: receivedBy,
-      receivedDate: '',
-      approvedBy: '',
-      approvalDate: '',
+      dispatchedBy: postNow ? (dispatchedBy || user.userName) : dispatchedBy,
+      dispatchDate: postNow ? transferDate : '',
+      receivedBy: postNow ? (receivedBy || user.userName) : receivedBy,
+      receivedDate: postNow ? transferDate : '',
+      approvedBy: postNow ? user.userName : '',
+      approvalDate: postNow ? transferDate : '',
+      postedBy: postNow ? user.userName : '',
+      postedByEmail: postNow ? (user.email || '') : '',
+      postedAt: postNow ? now : '',
       documentLink: safeDocLink,
       remarks: lineRemarks,
       statusReason: '',
       createdBy: user.userName,
+      createdByEmail: user.email || '',
       createdAt: now,
       relatedIssueNumber: relatedIssueNumber || undefined,
       sheetSyncStatus: 'synced',
@@ -5030,18 +5044,22 @@ function createTransfer_(ss, data, user) {
   const sh = ensureInterProjectTransfersSheet_(ss);
   appendRowsByHeaders_(sh, SHEET_HEADERS['Inter-Project Transfers'], rowsToInsert);
   const transferNumbers = createdEntries.map(function (e) { return e.transferNumber; });
+  const actorTag = user.userName + (user.email ? ' <' + user.email + '>' : '');
   createdEntries.forEach(function (e) {
     appendAudit_(
       ss,
       user,
-      'CREATE_TRANSFER',
+      postNow ? 'POST_TRANSFER' : 'CREATE_TRANSFER',
       'InterProjectTransfer',
       e.transferNumber,
-      'Created ' + e.transferNumber + ' (' + status + '): ' + e.transferQuantity + ' ' + e.unit +
-      ' ' + e.itemCode + ' ' + srcId + ' -> ' + dstId +
+      (postNow ? 'Posted ' : 'Created draft ') + e.transferNumber + ' (' + (postNow ? 'Posted' : 'Draft') + '): ' + e.transferQuantity + ' ' + e.unit +
+      ' ' + e.itemCode + ' ' + srcId + ' (' + srcLoc.locationName + ') -> ' + dstId + ' (' + dstLoc.locationName + ') · By: ' + actorTag +
       (multi ? ' [Batch of ' + createdEntries.length + ']' : '')
     );
   });
+  if (postNow) {
+    refreshStockSummarySheet_(ss);
+  }
   return Object.assign({}, createdEntries[0], {
     entry: createdEntries[0],
     entries: createdEntries,
@@ -5053,20 +5071,19 @@ function createTransfer_(ss, data, user) {
 function handleTransferAction_(ss, transferNumber, data, user) {
   data = data || {};
   const trNo = String(transferNumber || '').trim();
-  const act = String(data.action || '').trim().toLowerCase();
+  const rawAct = String(data.action || '').trim().toLowerCase();
+  if (rawAct === 'approve' || rawAct === 'reject') {
+    throw new Error('Approval workflow has been removed. Use direct posting (Print Preview → Submit) instead.');
+  }
+  const act = rawAct === 'submit' ? 'post' : rawAct;
   const allowedTransitions = {
-    submit: { from: ['Draft'], to: 'Pending Approval' },
-    approve: { from: ['Pending Approval'], to: 'Approved' },
-    reject: { from: ['Pending Approval'], to: 'Rejected' },
+    post: { from: ['Draft', 'Pending Approval', 'Approved', 'Dispatched / In Transit'], to: 'Received / Completed' },
     dispatch: { from: ['Approved'], to: 'Dispatched / In Transit' },
     receive: { from: ['Dispatched / In Transit'], to: 'Received / Completed' },
     cancel: { from: ['Draft', 'Pending Approval', 'Approved'], to: 'Cancelled' },
   };
   const rule = allowedTransitions[act];
-  if (!rule) throw new Error('Unsupported transfer action: ' + act);
-  if ((act === 'approve' || act === 'reject') && user.role !== 'Administrator' && user.role !== 'Approver') {
-    throw new Error('Role "' + user.role + '" cannot ' + act + ' inter-project transfers.');
-  }
+  if (!rule) throw new Error('Unsupported transfer action: ' + rawAct);
   const sh = ensureInterProjectTransfersSheet_(ss);
   const headers = SHEET_HEADERS['Inter-Project Transfers'];
   const objs = getSheetObjects_(ss, STOCK_CONFIG.SHEETS.INTER_PROJECT_TRANSFERS, headers);
@@ -5080,25 +5097,33 @@ function handleTransferAction_(ss, transferNumber, data, user) {
   }
   const now = new Date().toISOString();
   const today = now.slice(0, 10);
-  if (act === 'submit' || act === 'approve' || act === 'dispatch') {
+  const needsSourceCheck = act === 'dispatch' || (act === 'post' && curStatus !== 'Dispatched / In Transit');
+  if (needsSourceCheck) {
     const stock = calculateProjectLocationItemBalanceGas_(existing.sourceProjectId, existing.sourceLocationId || existing.sourceLocationName || '', existing.itemId, db, existing.variantId || '');
-    if (existing.transferQuantity > stock.closingStock) {
+    if (existing.transferQuantity > stock.closingStock + 1e-6) {
       throw new Error('Insufficient stock at ' + (stock.location ? stock.location.locationName : 'source location') + '. Available: ' + stock.closingStock + ', Transfer Qty: ' + existing.transferQuantity + '.');
     }
     existing.sourceAvailableQty = stock.closingStock;
   }
-  if (act === 'approve') {
+  if (act === 'post') {
+    existing.dispatchedBy = String(data.dispatchedBy || '').trim() || existing.dispatchedBy || user.userName;
+    existing.dispatchDate = existing.dispatchDate || String(data.dispatchDate || '').trim() || existing.transferDate || today;
+    existing.receivedBy = String(data.receivedBy || '').trim() || existing.receivedBy || user.userName;
+    existing.receivedDate = String(data.receivedDate || '').trim() || today;
     existing.approvedBy = user.userName;
     existing.approvalDate = today;
-  } else if (act === 'reject') {
-    existing.statusReason = String(data.reason || '').trim();
-    existing.rejectionReason = existing.statusReason;
+    existing.postedBy = user.userName;
+    existing.postedByEmail = user.email || '';
+    existing.postedAt = now;
   } else if (act === 'dispatch') {
     existing.dispatchedBy = String(data.dispatchedBy || '').trim() || existing.dispatchedBy || user.userName;
     existing.dispatchDate = String(data.dispatchDate || '').trim() || today;
   } else if (act === 'receive') {
     existing.receivedBy = String(data.receivedBy || '').trim() || existing.receivedBy || user.userName;
     existing.receivedDate = String(data.receivedDate || '').trim() || today;
+    existing.postedBy = existing.postedBy || user.userName;
+    existing.postedByEmail = existing.postedByEmail || user.email || '';
+    existing.postedAt = existing.postedAt || now;
   } else if (act === 'cancel') {
     existing.statusReason = String(data.reason || '').trim();
     existing.cancellationReason = existing.statusReason;
@@ -5113,8 +5138,9 @@ function handleTransferAction_(ss, transferNumber, data, user) {
   existing.modifiedBy = user.userName;
   existing.modificationTime = now;
   patchRowByHeaders_(sh, rowObj._rowNumber, headers, buildTransferSheetRowObj_(existing));
-  appendAudit_(ss, user, act.toUpperCase() + '_TRANSFER', 'InterProjectTransfer', trNo, trNo + ': ' + curStatus + ' -> ' + rule.to);
-  if (act === 'dispatch' || act === 'receive') {
+  const actorTag = user.userName + (user.email ? ' <' + user.email + '>' : '');
+  appendAudit_(ss, user, act.toUpperCase() + '_TRANSFER', 'InterProjectTransfer', trNo, trNo + ': ' + curStatus + ' -> ' + (rule.to === 'Received / Completed' ? 'Posted' : rule.to) + ' · By: ' + actorTag);
+  if (act === 'post' || act === 'dispatch' || act === 'receive') {
     refreshStockSummarySheet_(ss);
   }
   return Object.assign({}, existing, { entry: existing });

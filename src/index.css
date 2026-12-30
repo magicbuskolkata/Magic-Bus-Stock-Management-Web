@@ -260,6 +260,50 @@
     break-inside: avoid !important;
     page-break-inside: avoid !important;
   }
+  @page posting-preview-portrait {
+    size: A4 portrait;
+    margin: 9mm 10mm;
+  }
+  body.printing-posting-preview,
+  body.printing-posting-preview #root,
+  body.printing-posting-preview #root > div {
+    background: #ffffff !important;
+  }
+  body.printing-posting-preview .print-only-report,
+  body.printing-posting-preview .print-only-item-modal,
+  body.printing-posting-preview .print-only-requisition-form,
+  body.printing-posting-preview .print-only-stock-summary {
+    display: none !important;
+  }
+  body.printing-posting-preview #root > * {
+    display: none !important;
+  }
+  body.printing-posting-preview > .print-only-posting-preview,
+  body.printing-posting-preview .print-only-posting-preview-portal {
+    display: block !important;
+    page: posting-preview-portrait;
+    width: 100% !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    overflow: visible !important;
+    background: #ffffff !important;
+  }
+  body.printing-posting-preview .posting-preview-sheet {
+    max-width: 100% !important;
+    width: 100% !important;
+    margin: 0 !important;
+    padding: 2mm 1mm !important;
+    box-shadow: none !important;
+    border: none !important;
+  }
+  body.printing-posting-preview .posting-preview-sheet table {
+    width: 100% !important;
+    border-collapse: collapse !important;
+  }
+  body.printing-posting-preview .posting-preview-sheet tr {
+    break-inside: avoid !important;
+    page-break-inside: avoid !important;
+  }
   main {
     padding: 0 !important;
     margin: 0 !important;

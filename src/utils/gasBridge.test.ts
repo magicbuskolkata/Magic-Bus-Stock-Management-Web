@@ -54,7 +54,7 @@ test('Every frontend Stock REST operation maps to a standalone Stock_Code.gs han
     { method: 'GET', url: '/api/transfers', expectedAction: 'getInterProjectTransfers' },
     { method: 'POST', url: '/api/transfers', body: { sourceProjectId: 'P1', destinationProjectId: 'P2' }, expectedAction: 'createTransfer' },
     { method: 'POST', url: '/api/transfers/sync-retry', body: { entries: [] }, expectedAction: 'upsertTransfers' },
-    { method: 'PUT', url: '/api/transfers/TRF%2F2026-27%2F0001/action', body: { action: 'approve' }, expectedAction: 'transferAction' },
+    { method: 'PUT', url: '/api/transfers/TRF%2F2026-27%2F0001/action', body: { action: 'post' }, expectedAction: 'transferAction' },
     { method: 'PUT', url: '/api/transfers/TRF%2F2026-27%2F0001', body: { remarks: 'edit' }, expectedAction: 'updateTransfer' },
     { method: 'PUT', url: '/api/outwards/ISS%2F2026-27%2F0001/action', body: { action: 'dispatch' }, expectedAction: 'outwardAction' },
     { method: 'PUT', url: '/api/outwards/ISS%2F2026-27%2F0001', body: { remarks: 'updated' }, expectedAction: 'updateOutward' },

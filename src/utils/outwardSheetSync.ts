@@ -64,6 +64,16 @@ export function formatApprovalStatusLabel(status: ApprovalStatus): string {
   return status;
 }
 
+export function formatOutwardDisplayStatus(
+  entry: Pick<OutwardStockEntry, 'dispatchStatus' | 'approvalStatus'>,
+): 'Posted' | 'Draft' | 'Cancelled' {
+  if (entry.dispatchStatus === 'Dispatched') return 'Posted';
+  if (entry.dispatchStatus === 'Cancelled' || entry.approvalStatus === 'Rejected') {
+    return 'Cancelled';
+  }
+  return 'Draft';
+}
+
 export function normalizeOutwardSyncStatus(
   entry: Pick<OutwardStockEntry, 'sheetSyncStatus'>,
 ): SheetSyncStatus {
@@ -275,6 +285,10 @@ export function normalizeRemoteOutwardEntry(raw: OutwardStockEntry, syncedAt: st
     modificationTime: String(raw.modificationTime || '').trim() || undefined,
     locationId: String(raw.locationId || '').trim() || undefined,
     locationName: String(raw.locationName || '').trim() || undefined,
+    postedBy: raw.postedBy ? String(raw.postedBy).trim() : undefined,
+    postedByEmail: raw.postedByEmail ? String(raw.postedByEmail).trim() : undefined,
+    postedAt: raw.postedAt ? String(raw.postedAt).trim() : undefined,
+    createdByEmail: raw.createdByEmail ? String(raw.createdByEmail).trim() : undefined,
     sheetSyncStatus: 'synced',
     sheetSyncError: undefined,
     lastSyncedAt: syncedAt,
@@ -338,6 +352,10 @@ export function mergeOutwardsFromSheet(
       documentLink: remote.documentLink || local.documentLink,
       locationId: remote.locationId || local.locationId,
       locationName: remote.locationName || local.locationName,
+      postedBy: remote.postedBy || local.postedBy,
+      postedByEmail: remote.postedByEmail || local.postedByEmail,
+      postedAt: remote.postedAt || local.postedAt,
+      createdByEmail: remote.createdByEmail || local.createdByEmail,
       sheetSyncStatus: 'synced',
       sheetSyncError: undefined,
       lastSyncedAt: syncedAt,

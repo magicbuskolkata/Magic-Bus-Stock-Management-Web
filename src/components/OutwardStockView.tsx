@@ -23,6 +23,7 @@ import { getGasConfig } from '../utils/gasBridge';
 import type {
   ExtractedDispatchDocument,
   InterProjectTransferEntry,
+  OperatorIdentity,
   OutwardStockEntry,
   SheetSyncStatus,
   StockDatabase,
@@ -50,6 +51,7 @@ import { generateNextRequisitionNo } from '../utils/numberGenerator';
 import {
   OUTWARDS_STOCK_SHEET_NAME,
   formatApprovalStatusLabel,
+  formatOutwardDisplayStatus,
   formatOutwardSyncStatusLabel,
   getSafeDocumentHref,
   normalizeOutwardSyncStatus,
@@ -92,6 +94,10 @@ import { QuickAddEmployeeModal, type EmployeeSyncMeta } from './QuickAddEmployee
 import { RequisitionFormModal } from './RequisitionFormModal';
 import { SearchableSelect } from './SearchableSelect';
 import { SelectDonorStockModal } from './SelectDonorStockModal';
+import {
+  TransactionPrintPreviewModal,
+  type OutwardPrintPreviewPayload,
+} from './TransactionPrintPreviewModal';
 
 interface OutwardDraftLine {
   id: string;
@@ -136,6 +142,7 @@ function clampAllocationsToShortage(
 interface OutwardStockViewProps {
   db: StockDatabase;
   userRole: UserRole;
+  currentUser?: OperatorIdentity;
   onRefresh: () => Promise<void>;
   onNotify: (type: 'success' | 'error', msg: string) => void;
   initialSection?: 'regular' | 'transfer';
@@ -143,9 +150,25 @@ interface OutwardStockViewProps {
   onClearInitialFocus?: () => void;
 }
 
+function makeClientRequestId(prefix: string): string {
+  return `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
+function formatPostingTimestampNow(): string {
+  return new Date().toLocaleString('en-IN', {
+    day: '2-digit',
+    month: 'short',
+    year: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+  });
+}
+
 export function OutwardStockView({
   db,
   userRole,
+  currentUser,
   onRefresh,
   onNotify,
   initialSection,
@@ -157,7 +180,6 @@ export function OutwardStockView({
     canonicalRole === 'Admin' ||
     canonicalRole === 'Store Manager' ||
     canonicalRole === 'Store Officer';
-  const canApprove = canonicalRole === 'Admin' || canonicalRole === 'Store Manager';
   const isAdmin = isAdminRole(userRole);
 
   const [activeSection, setActiveSection] = useState<'regular' | 'transfer'>(
@@ -209,8 +231,43 @@ export function OutwardStockView({
   const [dispatchLocationErrorByDoc, setDispatchLocationErrorByDoc] = useState<Record<string, string>>({});
   const [pendingConfirm, setPendingConfirm] = useState<{
     issueNumber: string;
-    action: 'reject' | 'cancel';
+    action: 'cancel';
   } | null>(null);
+  const [postingPreview, setPostingPreview] = useState<OutwardPrintPreviewPayload | null>(null);
+  const [postingPreviewError, setPostingPreviewError] = useState<string | null>(null);
+  const pendingPostActionRef = useRef<
+    | {
+        kind: 'manual';
+        clientRequestId: string;
+        validLines: Array<{
+          itemId: string;
+          variantId?: string;
+          requiredQuantity: number;
+          issuedQuantity: number;
+          transferAllocations?: Array<{
+            sourceProjectId: string;
+            sourceLocationId?: string;
+            sourceLocationName?: string;
+            transferQuantity: number;
+          }>;
+        }>;
+      }
+    | {
+        kind: 'pdf';
+        clientRequestId: string;
+        docIdx: number;
+        doc: ExtractedDispatchDocument;
+        docKey: string;
+        docLocationId: string;
+        validLines: ExtractedDispatchDocument['items'];
+      }
+    | {
+        kind: 'row';
+        clientRequestId: string;
+        issueNumber: string;
+      }
+    | null
+  >(null);
   const hasMountSyncedRef = useRef(false);
   const [syncingSheet, setSyncingSheet] = useState(false);
   const [retryingSyncKey, setRetryingSyncKey] = useState<string | null>(null);
@@ -229,7 +286,7 @@ export function OutwardStockView({
     onClearInitialFocus?.();
   }, [initialSection, initialFocusQuery, onClearInitialFocus]);
   const [statusFilter, setStatusFilter] = useState<
-    'all' | 'pending' | 'approved' | 'dispatched' | 'rejected' | 'cancelled' | 'unsynced'
+    'all' | 'posted' | 'draft' | 'cancelled' | 'unsynced'
   >('all');
   const [locationFilter, setLocationFilter] = useState<string>('');
   const [sortField, setSortField] = useState<
@@ -698,7 +755,7 @@ export function OutwardStockView({
         employeeName: empLabel || '—',
         itemLineCount: 1,
         totalIssuedQuantity: issue?.issuedQuantity || 0,
-        workflowStatusLabel: 'Transfers Pending Approval',
+        workflowStatusLabel: 'Transfers Posted',
         databaseSaveStatus: 'Saved to Database',
         syncStatus: trfSyncStatus,
         syncError: trfSyncStatus === 'synced' ? undefined : res.syncError,
@@ -724,6 +781,131 @@ export function OutwardStockView({
       onNotify('error', (err as Error).message);
     } finally {
       setCreatingFulfilTransfers(false);
+    }
+  };
+
+  const executeManualPost = async (
+    validLines: Array<{
+      itemId: string;
+      variantId?: string;
+      requiredQuantity: number;
+      issuedQuantity: number;
+      transferAllocations?: Array<{
+        sourceProjectId: string;
+        sourceLocationId?: string;
+        sourceLocationName?: string;
+        transferQuantity: number;
+      }>;
+    }>,
+    confirmDispatchNow: boolean,
+    clientRequestId: string,
+  ): Promise<boolean> => {
+    setSaving(true);
+    setPostingPreviewError(null);
+    try {
+      const res = await apiRequest<{
+        entries?: OutwardStockEntry[];
+        requisitionNo?: string;
+        databaseSaved?: boolean;
+        sheetSynced?: boolean;
+        syncStatus?: SheetSyncStatus;
+        syncError?: string;
+        createdTransfers?: InterProjectTransferEntry[];
+        transferNumbers?: string[];
+        transferSheetSynced?: boolean;
+        transferSyncStatus?: SheetSyncStatus;
+        transferSyncError?: string;
+      }>('/api/outwards', {
+        method: 'POST',
+        body: JSON.stringify({
+          requisitionNo,
+          requisitionDate,
+          projectId,
+          locationId,
+          employeeId,
+          dispatchDate,
+          confirmDispatchNow,
+          clientRequestId,
+          remarks,
+          lines: validLines,
+        }),
+      });
+      const created = Array.isArray(res.entries) ? res.entries : [];
+      const createdTrfNumbers = Array.isArray(res.transferNumbers) ? res.transferNumbers : [];
+      const primaryIssueNumber = created.length > 0 ? created[0].issueNumber : undefined;
+      const issueRef =
+        created.length > 0
+          ? created.map((e) => e.issueNumber).join(', ')
+          : res.requisitionNo || requisitionNo.trim() || 'Outward Issue';
+      const isPosted =
+        created.length > 0 ? created[0].dispatchStatus === 'Dispatched' : confirmDispatchNow;
+      const lineCount = created.length > 0 ? created.length : validLines.length;
+      const totalIssuedQty =
+        created.length > 0
+          ? created.reduce((sum, e) => sum + e.issuedQuantity, 0)
+          : validLines.reduce((sum, l) => sum + l.issuedQuantity, 0);
+      const projLabel = formatProjectLabel(projectId, projectMap.get(projectId)?.projectName);
+      const empLabel = employeeMap.get(employeeId)?.employeeName || employeeId;
+      const syncStatus = resolveSyncStatus(res);
+      const syncLabel = formatOutwardSyncStatusLabel(syncStatus);
+      const trfSyncStatus =
+        createdTrfNumbers.length > 0
+          ? resolveSyncStatus({
+              sheetSynced: res.transferSheetSynced,
+              syncStatus: res.transferSyncStatus,
+            })
+          : undefined;
+
+      setFlashConfirmation({
+        id: Date.now(),
+        title: isPosted
+          ? 'Material Issue Posted & Stock Balance Updated'
+          : createdTrfNumbers.length > 0
+            ? `Outward Draft Saved & ${createdTrfNumbers.length} Transfer${createdTrfNumbers.length === 1 ? '' : 's'} Posted`
+            : 'Material Issue Draft Saved',
+        issueNumber: issueRef,
+        primaryIssueNumber,
+        projectName: projLabel,
+        employeeName: empLabel,
+        itemLineCount: lineCount,
+        totalIssuedQuantity: totalIssuedQty,
+        workflowStatusLabel: isPosted ? 'Posted' : 'Draft',
+        databaseSaveStatus: 'Saved to Database',
+        syncStatus,
+        syncError: syncStatus === 'synced' ? undefined : res.syncError,
+        retryIssueNumber: created.length === 1 ? created[0].issueNumber : undefined,
+        linkedTransferNumbers: createdTrfNumbers.length > 0 ? createdTrfNumbers : undefined,
+        transferSyncStatus: trfSyncStatus,
+        transferSyncError: trfSyncStatus === 'synced' ? undefined : res.transferSyncError,
+      });
+
+      if (syncStatus === 'synced' && (!trfSyncStatus || trfSyncStatus === 'synced')) {
+        setSyncWarning(null);
+        onNotify(
+          'success',
+          `${isPosted ? 'Posted' : 'Saved'} ${issueRef}${createdTrfNumbers.length > 0 ? ` with transfer(s) ${createdTrfNumbers.join(', ')}` : ''} for ${projLabel}. Google Sheets: ${syncLabel}.`,
+        );
+      } else {
+        setSyncWarning(null);
+        onNotify(
+          'error',
+          `Saved ${issueRef}${createdTrfNumbers.length > 0 ? ` and ${createdTrfNumbers.length} transfer(s)` : ''} to database; Google Sheets sync failed or pending.`,
+        );
+      }
+
+      setRequisitionNo('');
+      setRemarks('');
+      setLines([createEmptyOutwardLine()]);
+      setShowOtherVariantsByLine({});
+      await onRefresh();
+      return true;
+    } catch (err) {
+      const msg = (err as Error).message;
+      setPostingPreviewError(msg);
+      onNotify('error', msg);
+      return false;
+    } finally {
+      setSaving(false);
     }
   };
 
@@ -756,7 +938,7 @@ export function OutwardStockView({
     if (confirmDispatchNow && cannotDirectDispatch) {
       onNotify(
         'error',
-        'Insufficient available stock — negative stock is not allowed. Submit as a Pending Requisition first, wait for linked transfers to be received, and then dispatch.',
+        'Insufficient available stock — negative stock is not allowed. Save as a Draft first or transfer stock in before posting.',
       );
       return;
     }
@@ -776,107 +958,56 @@ export function OutwardStockView({
           : undefined,
     }));
 
-    setSaving(true);
-    try {
-      const res = await apiRequest<{
-        entries?: OutwardStockEntry[];
-        requisitionNo?: string;
-        databaseSaved?: boolean;
-        sheetSynced?: boolean;
-        syncStatus?: SheetSyncStatus;
-        syncError?: string;
-        createdTransfers?: InterProjectTransferEntry[];
-        transferNumbers?: string[];
-        transferSheetSynced?: boolean;
-        transferSyncStatus?: SheetSyncStatus;
-        transferSyncError?: string;
-      }>('/api/outwards', {
-        method: 'POST',
-        body: JSON.stringify({
-          requisitionNo,
-          requisitionDate,
-          projectId,
-          locationId,
-          employeeId,
-          dispatchDate,
-          confirmDispatchNow,
-          remarks,
-          lines: validLines,
-        }),
-      });
-      const created = Array.isArray(res.entries) ? res.entries : [];
-      const createdTrfNumbers = Array.isArray(res.transferNumbers) ? res.transferNumbers : [];
-      const primaryIssueNumber = created.length > 0 ? created[0].issueNumber : undefined;
-      const issueRef =
-        created.length > 0
-          ? created.map((e) => e.issueNumber).join(', ')
-          : res.requisitionNo || requisitionNo.trim() || 'Outward Issue';
-      const isDispatched =
-        created.length > 0 ? created[0].dispatchStatus === 'Dispatched' : confirmDispatchNow;
-      const lineCount = created.length > 0 ? created.length : validLines.length;
-      const totalIssuedQty =
-        created.length > 0
-          ? created.reduce((sum, e) => sum + e.issuedQuantity, 0)
-          : validLines.reduce((sum, l) => sum + l.issuedQuantity, 0);
-      const projLabel = formatProjectLabel(projectId, projectMap.get(projectId)?.projectName);
-      const empLabel = employeeMap.get(employeeId)?.employeeName || employeeId;
-      const syncStatus = resolveSyncStatus(res);
-      const syncLabel = formatOutwardSyncStatusLabel(syncStatus);
-      const trfSyncStatus =
-        createdTrfNumbers.length > 0
-          ? resolveSyncStatus({
-              sheetSynced: res.transferSheetSynced,
-              syncStatus: res.transferSyncStatus,
-            })
-          : undefined;
-
-      setFlashConfirmation({
-        id: Date.now(),
-        title: isDispatched
-          ? 'Outward Stock Dispatched & Balance Updated'
-          : createdTrfNumbers.length > 0
-            ? `Outward Requisition Saved & ${createdTrfNumbers.length} Transfer${createdTrfNumbers.length === 1 ? '' : 's'} Created`
-            : 'Outward Requisition Saved',
-        issueNumber: issueRef,
-        primaryIssueNumber,
-        projectName: projLabel,
-        employeeName: empLabel,
-        itemLineCount: lineCount,
-        totalIssuedQuantity: totalIssuedQty,
-        workflowStatusLabel: isDispatched ? 'Dispatched' : 'Pending Approval',
-        databaseSaveStatus: 'Saved to Database',
-        syncStatus,
-        syncError: syncStatus === 'synced' ? undefined : res.syncError,
-        retryIssueNumber: created.length === 1 ? created[0].issueNumber : undefined,
-        linkedTransferNumbers: createdTrfNumbers.length > 0 ? createdTrfNumbers : undefined,
-        transferSyncStatus: trfSyncStatus,
-        transferSyncError: trfSyncStatus === 'synced' ? undefined : res.transferSyncError,
-      });
-
-      if (syncStatus === 'synced' && (!trfSyncStatus || trfSyncStatus === 'synced')) {
-        setSyncWarning(null);
-        onNotify(
-          'success',
-          `${isDispatched ? 'Dispatched' : 'Saved'} ${issueRef}${createdTrfNumbers.length > 0 ? ` with transfer(s) ${createdTrfNumbers.join(', ')}` : ''} for ${projLabel}. Google Sheets: ${syncLabel}.`,
-        );
-      } else {
-        setSyncWarning(null);
-        onNotify(
-          'error',
-          `Saved ${issueRef}${createdTrfNumbers.length > 0 ? ` and ${createdTrfNumbers.length} transfer(s)` : ''} to database; Google Sheets sync failed or pending.`,
-        );
-      }
-
-      setRequisitionNo('');
-      setRemarks('');
-      setLines([createEmptyOutwardLine()]);
-      setShowOtherVariantsByLine({});
-      await onRefresh();
-    } catch (err) {
-      onNotify('error', (err as Error).message);
-    } finally {
-      setSaving(false);
+    const clientRequestId = makeClientRequestId('ISS');
+    if (!confirmDispatchNow) {
+      await executeManualPost(validLines, false, clientRequestId);
+      return;
     }
+
+    const previewLines = populated.map((l) => {
+      const item = itemMap.get(l.itemId);
+      const variantObj = l.variantId ? variantMap.get(l.variantId) : undefined;
+      const avail = getLocationAvailable(projectId, locationId, l.itemId, l.variantId);
+      return {
+        itemName: item?.itemName || l.itemId,
+        itemCode: item?.itemCode,
+        categoryName: item?.categoryName,
+        variantSku: variantObj?.variantSku,
+        variantLabel: variantObj ? getVariantDisplayLabel(variantObj) : undefined,
+        availableStock: avail,
+        requiredQuantity: Number(l.requiredQuantity) || 0,
+        issuedQuantity: Number(l.issuedQuantity) || 0,
+        unit: item?.unit || 'Nos',
+      };
+    });
+
+    const projObj = projectMap.get(projectId);
+    const empObj = employeeMap.get(employeeId);
+    const locObj = locationIndex.byId.get(locationId);
+    pendingPostActionRef.current = { kind: 'manual', clientRequestId, validLines };
+    setPostingPreviewError(null);
+    setPostingPreview({
+      mode: 'outward',
+      clientRequestId,
+      title: 'Material Issue Slip',
+      issueNumbersLabel:
+        previewLines.length > 1
+          ? `Auto-assigned on submit (${previewLines.length} lines)`
+          : 'Auto-assigned on submit',
+      requisitionNo: requisitionNo.trim() || 'Auto-assigned on submit',
+      requisitionDate,
+      projectId,
+      projectName: projObj?.projectName || projectId,
+      employeeName: empObj?.employeeName || employeeId,
+      employeeId,
+      receivingLocation: locObj ? formatLocationLabel(locObj) : locationId,
+      dispatchDate,
+      remarks: remarks.trim(),
+      postedByName: currentUser?.userName || 'Operator',
+      postedByEmail: currentUser?.email || '',
+      postingDateTime: formatPostingTimestampNow(),
+      lines: previewLines,
+    });
   };
 
   const handleDispatchPdfUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -908,6 +1039,118 @@ export function OutwardStockView({
     } finally {
       setExtracting(false);
       e.target.value = '';
+    }
+  };
+
+  const executeExtractedDispatchPost = async (
+    docIdx: number,
+    doc: ExtractedDispatchDocument,
+    docKey: string,
+    docLocationId: string,
+    validLines: ExtractedDispatchDocument['items'],
+    confirmDispatchNow: boolean,
+    clientRequestId: string,
+  ): Promise<boolean> => {
+    setSaving(true);
+    setPostingPreviewError(null);
+    try {
+      const res = await apiRequest<{
+        entries?: OutwardStockEntry[];
+        requisitionNo?: string;
+        databaseSaved?: boolean;
+        sheetSynced?: boolean;
+        syncStatus?: SheetSyncStatus;
+        syncError?: string;
+      }>('/api/outwards', {
+        method: 'POST',
+        body: JSON.stringify({
+          requisitionNo: doc.requisitionNo,
+          requisitionDate: doc.requisitionDate || new Date().toISOString().slice(0, 10),
+          projectId: doc.matchedProjectId,
+          locationId: docLocationId,
+          employeeId: doc.matchedEmployeeId,
+          dispatchDate: doc.dispatchDate || new Date().toISOString().slice(0, 10),
+          receivedDate: doc.receivedDate,
+          documentLink: doc.storedFileUrl,
+          confirmDispatchNow,
+          clientRequestId,
+          remarks: `From Dispatch PDF (${doc.fileName})${
+            doc.supervisor ? ` · Supervisor: ${doc.supervisor}` : ''
+          }`,
+          lines: validLines.map((it) => ({
+            itemId: it.matchedItemId,
+            variantId: it.matchedVariantId || undefined,
+            requiredQuantity: it.requiredQuantity,
+            issuedQuantity: it.issuedQuantity,
+          })),
+        }),
+      });
+      const created = Array.isArray(res.entries) ? res.entries : [];
+      const issueRef =
+        created.length > 0
+          ? created.map((e) => e.issueNumber).join(', ')
+          : res.requisitionNo || doc.requisitionNo || 'Dispatch';
+      const isPosted =
+        created.length > 0 ? created[0].dispatchStatus === 'Dispatched' : confirmDispatchNow;
+      const lineCount = created.length > 0 ? created.length : validLines.length;
+      const totalIssuedQty =
+        created.length > 0
+          ? created.reduce((sum, e) => sum + e.issuedQuantity, 0)
+          : validLines.reduce((sum, it) => sum + it.issuedQuantity, 0);
+      const projLabel = formatProjectLabel(
+        doc.matchedProjectId,
+        projectMap.get(doc.matchedProjectId)?.projectName || doc.projectName,
+      );
+      const empLabel = employeeMap.get(doc.matchedEmployeeId)?.employeeName || doc.employeeName;
+      const syncStatus = resolveSyncStatus(res);
+      const syncLabel = formatOutwardSyncStatusLabel(syncStatus);
+
+      setFlashConfirmation({
+        id: Date.now(),
+        title: isPosted
+          ? 'Dispatch PDF Posted & Stock Balance Updated'
+          : 'Dispatch PDF Draft Saved',
+        issueNumber: issueRef,
+        projectName: projLabel,
+        employeeName: empLabel,
+        itemLineCount: lineCount,
+        totalIssuedQuantity: totalIssuedQty,
+        workflowStatusLabel: isPosted ? 'Posted' : 'Draft',
+        databaseSaveStatus: 'Saved to Database',
+        syncStatus,
+        syncError: syncStatus === 'synced' ? undefined : res.syncError,
+        retryIssueNumber: created.length === 1 ? created[0].issueNumber : undefined,
+      });
+
+      if (syncStatus === 'synced') {
+        setSyncWarning(null);
+        onNotify(
+          'success',
+          `${isPosted ? 'Posted' : 'Saved'} ${issueRef} (${totalIssuedQty} issued qty). Google Sheets: ${syncLabel}.`,
+        );
+      } else {
+        setSyncWarning(null);
+        onNotify(
+          'error',
+          `Saved ${issueRef} to database; "${OUTWARDS_STOCK_SHEET_NAME}" sync failed. See Retry Sync below.`,
+        );
+      }
+
+      setExtractedDocs((prev) => prev.filter((_, i) => i !== docIdx));
+      setDispatchLocationByDoc((prev) => {
+        const next = { ...prev };
+        delete next[docKey];
+        return next;
+      });
+      await onRefresh();
+      return true;
+    } catch (err) {
+      const msg = (err as Error).message;
+      setPostingPreviewError(msg);
+      onNotify('error', msg);
+      return false;
+    } finally {
+      setSaving(false);
     }
   };
 
@@ -953,121 +1196,89 @@ export function OutwardStockView({
           const locName = locationIndex.byId.get(docLocationId)?.locationName || 'selected location';
           onNotify(
             'error',
-            `Insufficient stock for "${item?.itemName || it.itemName}" at ${locName} (available: ${locAvail}, issued: ${qtyToIssue}). Save as Pending Requisition instead.`,
+            `Insufficient stock for "${item?.itemName || it.itemName}" at ${locName} (available: ${locAvail}, issued: ${qtyToIssue}). Save as Draft instead.`,
           );
           return;
         }
       }
     }
 
-    setSaving(true);
-    try {
-      const res = await apiRequest<{
-        entries?: OutwardStockEntry[];
-        requisitionNo?: string;
-        databaseSaved?: boolean;
-        sheetSynced?: boolean;
-        syncStatus?: SheetSyncStatus;
-        syncError?: string;
-      }>('/api/outwards', {
-        method: 'POST',
-        body: JSON.stringify({
-          requisitionNo: doc.requisitionNo,
-          requisitionDate: doc.requisitionDate || new Date().toISOString().slice(0, 10),
-          projectId: doc.matchedProjectId,
-          locationId: docLocationId,
-          employeeId: doc.matchedEmployeeId,
-          dispatchDate: doc.dispatchDate || new Date().toISOString().slice(0, 10),
-          receivedDate: doc.receivedDate,
-          documentLink: doc.storedFileUrl,
-          confirmDispatchNow,
-          remarks: `From Dispatch PDF (${doc.fileName})${
-            doc.supervisor ? ` · Supervisor: ${doc.supervisor}` : ''
-          }`,
-          lines: validLines.map((it) => ({
-            itemId: it.matchedItemId,
-            variantId: it.matchedVariantId || undefined,
-            requiredQuantity: it.requiredQuantity,
-            issuedQuantity: it.issuedQuantity,
-          })),
-        }),
-      });
-      const created = Array.isArray(res.entries) ? res.entries : [];
-      const issueRef =
-        created.length > 0
-          ? created.map((e) => e.issueNumber).join(', ')
-          : res.requisitionNo || doc.requisitionNo || 'Dispatch';
-      const isDispatched =
-        created.length > 0 ? created[0].dispatchStatus === 'Dispatched' : confirmDispatchNow;
-      const lineCount = created.length > 0 ? created.length : validLines.length;
-      const totalIssuedQty =
-        created.length > 0
-          ? created.reduce((sum, e) => sum + e.issuedQuantity, 0)
-          : validLines.reduce((sum, it) => sum + it.issuedQuantity, 0);
-      const projLabel = formatProjectLabel(
-        doc.matchedProjectId,
-        projectMap.get(doc.matchedProjectId)?.projectName || doc.projectName,
-      );
-      const empLabel = employeeMap.get(doc.matchedEmployeeId)?.employeeName || doc.employeeName;
-      const syncStatus = resolveSyncStatus(res);
-      const syncLabel = formatOutwardSyncStatusLabel(syncStatus);
-
-      setFlashConfirmation({
-        id: Date.now(),
-        title: isDispatched
-          ? 'Dispatch PDF Posted & Stock Balance Updated'
-          : 'Dispatch PDF Requisition Saved',
-        issueNumber: issueRef,
-        projectName: projLabel,
-        employeeName: empLabel,
-        itemLineCount: lineCount,
-        totalIssuedQuantity: totalIssuedQty,
-        workflowStatusLabel: isDispatched ? 'Dispatched' : 'Pending Approval',
-        databaseSaveStatus: 'Saved to Database',
-        syncStatus,
-        syncError: syncStatus === 'synced' ? undefined : res.syncError,
-        retryIssueNumber: created.length === 1 ? created[0].issueNumber : undefined,
-      });
-
-      if (syncStatus === 'synced') {
-        setSyncWarning(null);
-        onNotify(
-          'success',
-          `${isDispatched ? 'Dispatched' : 'Saved'} ${issueRef} (${totalIssuedQty} issued qty). Google Sheets: ${syncLabel}.`,
-        );
-      } else {
-        setSyncWarning(null);
-        onNotify(
-          'error',
-          `Saved ${issueRef} to database; "${OUTWARDS_STOCK_SHEET_NAME}" sync failed. See Retry Sync below.`,
-        );
-      }
-
-      setExtractedDocs((prev) => prev.filter((_, i) => i !== docIdx));
-      setDispatchLocationByDoc((prev) => {
-        const next = { ...prev };
-        delete next[docKey];
-        return next;
-      });
-      await onRefresh();
-    } catch (err) {
-      onNotify('error', (err as Error).message);
-    } finally {
-      setSaving(false);
+    const clientRequestId = makeClientRequestId('ISS');
+    if (!confirmDispatchNow) {
+      await executeExtractedDispatchPost(docIdx, doc, docKey, docLocationId, validLines, false, clientRequestId);
+      return;
     }
+
+    const projObj = projectMap.get(doc.matchedProjectId);
+    const empObj = employeeMap.get(doc.matchedEmployeeId);
+    const locObj = locationIndex.byId.get(docLocationId);
+    pendingPostActionRef.current = {
+      kind: 'pdf',
+      clientRequestId,
+      docIdx,
+      doc,
+      docKey,
+      docLocationId,
+      validLines,
+    };
+    setPostingPreviewError(null);
+    setPostingPreview({
+      mode: 'outward',
+      clientRequestId,
+      title: 'Material Issue Slip',
+      issueNumbersLabel:
+        validLines.length > 1
+          ? `Auto-assigned on submit (${validLines.length} lines)`
+          : 'Auto-assigned on submit',
+      requisitionNo: doc.requisitionNo || 'Auto-assigned on submit',
+      requisitionDate: doc.requisitionDate || new Date().toISOString().slice(0, 10),
+      projectId: doc.matchedProjectId,
+      projectName: projObj?.projectName || doc.projectName || doc.matchedProjectId,
+      employeeName: empObj?.employeeName || doc.employeeName || doc.matchedEmployeeId,
+      employeeId: doc.matchedEmployeeId,
+      receivingLocation: locObj ? formatLocationLabel(locObj) : docLocationId,
+      dispatchDate: doc.dispatchDate || new Date().toISOString().slice(0, 10),
+      remarks: `From Dispatch PDF (${doc.fileName})${doc.supervisor ? ` · Supervisor: ${doc.supervisor}` : ''}`,
+      postedByName: currentUser?.userName || 'Operator',
+      postedByEmail: currentUser?.email || '',
+      postingDateTime: formatPostingTimestampNow(),
+      lines: validLines.map((it) => {
+        const item = itemMap.get(it.matchedItemId);
+        const variantObj = it.matchedVariantId ? variantMap.get(it.matchedVariantId) : undefined;
+        return {
+          itemName: item?.itemName || it.itemName,
+          itemCode: item?.itemCode,
+          categoryName: item?.categoryName,
+          variantSku: variantObj?.variantSku,
+          variantLabel: variantObj ? getVariantDisplayLabel(variantObj) : undefined,
+          availableStock: getLocationAvailable(
+            doc.matchedProjectId,
+            docLocationId,
+            it.matchedItemId,
+            it.matchedVariantId,
+          ),
+          requiredQuantity: Number(it.requiredQuantity) || 0,
+          issuedQuantity: Number(it.issuedQuantity) || 0,
+          unit: item?.unit || it.unit || 'Nos',
+        };
+      }),
+    });
   };
 
   const handleOutwardAction = async (
     issueNumber: string,
-    action: 'approve' | 'reject' | 'dispatch' | 'cancel',
-  ) => {
-    if (action === 'dispatch') {
+    action: 'post' | 'cancel',
+    clientRequestId?: string,
+  ): Promise<boolean> => {
+    if (action === 'post') {
       const targetRow = db.outwardsStock.find((o) => o.issueNumber === issueNumber);
       if (targetRow && resolveEntryLocation(targetRow, locationIndex).isUnspecified) {
         onNotify('error', LOCATION_REQUIRED_MESSAGE);
         openEditModal(targetRow);
-        return;
+        return false;
       }
+      setSaving(true);
+      setPostingPreviewError(null);
     }
     try {
       const updated = await apiRequest<
@@ -1079,18 +1290,17 @@ export function OutwardStockView({
         }
       >(`/api/outwards/${encodeURIComponent(issueNumber)}/action`, {
         method: 'PUT',
-        body: JSON.stringify({ action }),
+        body: JSON.stringify({
+          action,
+          ...(clientRequestId ? { clientRequestId } : {}),
+        }),
       });
       const actionTitleMap = {
-        approve: 'Material Issue Approved',
-        dispatch: 'Outward Stock Dispatched & Balance Updated',
-        reject: 'Material Requisition Rejected',
+        post: 'Material Issue Posted & Stock Balance Updated',
         cancel: 'Material Issue Cancelled',
       };
       const statusLabelMap = {
-        approve: 'Approved',
-        dispatch: 'Dispatched',
-        reject: 'Rejected',
+        post: 'Posted',
         cancel: 'Cancelled',
       };
       const resolvedIssue = updated.issueNumber || issueNumber;
@@ -1135,8 +1345,97 @@ export function OutwardStockView({
         );
       }
       await onRefresh();
+      return true;
     } catch (err) {
-      onNotify('error', (err as Error).message);
+      const msg = (err as Error).message;
+      if (action === 'post') setPostingPreviewError(msg);
+      onNotify('error', msg);
+      return false;
+    } finally {
+      if (action === 'post') setSaving(false);
+    }
+  };
+
+  const openRowPostingPreview = (row: OutwardStockEntry) => {
+    const rowLoc = resolveEntryLocation(row, locationIndex);
+    if (rowLoc.isUnspecified) {
+      onNotify('error', LOCATION_REQUIRED_MESSAGE);
+      openEditModal(row);
+      return;
+    }
+    const avail = getLocationAvailable(
+      row.projectId,
+      rowLoc.locationId || rowLoc.locationName,
+      row.itemId,
+      row.variantId || '',
+      false,
+    );
+    const linkedItem = itemMap.get(row.itemId);
+    const variantObj = row.variantId ? variantMap.get(row.variantId) : undefined;
+    const clientRequestId = makeClientRequestId('ISS-POST');
+    pendingPostActionRef.current = {
+      kind: 'row',
+      clientRequestId,
+      issueNumber: row.issueNumber,
+    };
+    setPostingPreviewError(null);
+    setPostingPreview({
+      mode: 'outward',
+      clientRequestId,
+      title: 'Material Issue Slip',
+      issueNumbersLabel: row.issueNumber,
+      requisitionNo: row.requisitionNo || '—',
+      requisitionDate: row.requisitionDate || '—',
+      projectId: row.projectId,
+      projectName: projectMap.get(row.projectId)?.projectName || row.projectName || row.projectId,
+      employeeName: employeeMap.get(row.employeeId)?.employeeName || row.employeeName || row.employeeId,
+      employeeId: row.employeeId,
+      receivingLocation: rowLoc.locationName,
+      dispatchDate: row.dispatchDate || new Date().toISOString().slice(0, 10),
+      remarks: row.remarks || '',
+      postedByName: currentUser?.userName || 'Operator',
+      postedByEmail: currentUser?.email || '',
+      postingDateTime: formatPostingTimestampNow(),
+      lines: [
+        {
+          issueNumber: row.issueNumber,
+          itemName: linkedItem?.itemName || row.itemName,
+          itemCode: linkedItem?.itemCode || row.itemCode,
+          categoryName: linkedItem?.categoryName || row.categoryName,
+          variantSku: variantObj?.variantSku || row.variantSku,
+          variantLabel: variantObj ? getVariantDisplayLabel(variantObj) : undefined,
+          availableStock: avail,
+          requiredQuantity: Number(row.requiredQuantity) || 0,
+          issuedQuantity: Number(row.issuedQuantity) || 0,
+          unit: linkedItem?.unit || row.unit || 'Nos',
+        },
+      ],
+    });
+  };
+
+  const handleConfirmPostingPreview = async () => {
+    const pending = pendingPostActionRef.current;
+    if (!pending) return;
+    let ok = false;
+    if (pending.kind === 'manual') {
+      ok = await executeManualPost(pending.validLines, true, pending.clientRequestId);
+    } else if (pending.kind === 'pdf') {
+      ok = await executeExtractedDispatchPost(
+        pending.docIdx,
+        pending.doc,
+        pending.docKey,
+        pending.docLocationId,
+        pending.validLines,
+        true,
+        pending.clientRequestId,
+      );
+    } else {
+      ok = await handleOutwardAction(pending.issueNumber, 'post', pending.clientRequestId);
+    }
+    if (ok) {
+      pendingPostActionRef.current = null;
+      setPostingPreview(null);
+      setPostingPreviewError(null);
     }
   };
 
@@ -1215,14 +1514,7 @@ export function OutwardStockView({
         editingRow.employeeName;
       const syncStatus = resolveSyncStatus(updated);
       const syncLabel = formatOutwardSyncStatusLabel(syncStatus);
-      const workflowStatusLabel =
-        updated.dispatchStatus === 'Dispatched'
-          ? 'Dispatched'
-          : updated.dispatchStatus === 'Cancelled'
-            ? updated.approvalStatus === 'Rejected'
-              ? 'Rejected'
-              : 'Cancelled'
-            : formatApprovalStatusLabel(updated.approvalStatus);
+      const workflowStatusLabel = formatOutwardDisplayStatus(updated);
 
       setFlashConfirmation({
         id: Date.now(),
@@ -1329,19 +1621,14 @@ export function OutwardStockView({
   }, [db.outwardsStock]);
 
   const registerCounts = useMemo(() => {
-    let pendingApproval = 0;
-    let approvedAwaiting = 0;
-    let dispatched = 0;
+    let draft = 0;
+    let posted = 0;
     for (const row of db.outwardsStock) {
-      if (row.dispatchStatus === 'Dispatched') {
-        dispatched += 1;
-      } else if (row.dispatchStatus === 'Draft' && row.approvalStatus === 'Approved') {
-        approvedAwaiting += 1;
-      } else if (row.dispatchStatus !== 'Cancelled' && row.approvalStatus === 'Pending') {
-        pendingApproval += 1;
-      }
+      const display = formatOutwardDisplayStatus(row);
+      if (display === 'Posted') posted += 1;
+      else if (display === 'Draft') draft += 1;
     }
-    return { pendingApproval, approvedAwaiting, dispatched };
+    return { draft, posted };
   }, [db.outwardsStock]);
 
   const handleSort = (field: typeof sortField) => {
@@ -1356,16 +1643,13 @@ export function OutwardStockView({
   const filteredSortedRows = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     const filtered = db.outwardsStock.filter((row) => {
-      if (statusFilter === 'pending') {
-        if (!(row.approvalStatus === 'Pending' && row.dispatchStatus !== 'Cancelled')) return false;
-      } else if (statusFilter === 'approved') {
-        if (!(row.approvalStatus === 'Approved' && row.dispatchStatus === 'Draft')) return false;
-      } else if (statusFilter === 'dispatched') {
-        if (row.dispatchStatus !== 'Dispatched') return false;
-      } else if (statusFilter === 'rejected') {
-        if (row.approvalStatus !== 'Rejected') return false;
+      const display = formatOutwardDisplayStatus(row);
+      if (statusFilter === 'posted') {
+        if (display !== 'Posted') return false;
+      } else if (statusFilter === 'draft') {
+        if (display !== 'Draft') return false;
       } else if (statusFilter === 'cancelled') {
-        if (row.dispatchStatus !== 'Cancelled') return false;
+        if (display !== 'Cancelled') return false;
       } else if (statusFilter === 'unsynced') {
         if (normalizeOutwardSyncStatus(row) === 'synced') return false;
       }
@@ -1744,8 +2028,8 @@ export function OutwardStockView({
             <h1 className="text-xl font-bold text-[#0B2E59]">Outward Stock &amp; Material Issue</h1>
             <p className="text-xs text-slate-500">
               {activeSection === 'transfer'
-                ? 'Move stock between projects with approval, dispatch, and receipt confirmation · Separate In-Transit tracking'
-                : 'Stock decreases only after Approved & Dispatched confirmation · Tracks project-wise available balance'}
+                ? 'Move stock between projects and locations · Review Print Preview and Submit to post directly'
+                : 'Review Print Preview and click Submit to post directly · Tracks project-wise available balance'}
             </p>
           </div>
 
@@ -1922,6 +2206,7 @@ export function OutwardStockView({
         <ProjectTransferPanel
           db={db}
           userRole={userRole}
+          currentUser={currentUser}
           onRefresh={onRefresh}
           onNotify={onNotify}
           initialSearch={transferFocusQuery}
@@ -1939,8 +2224,8 @@ export function OutwardStockView({
               Upload Materials Dispatch / Requisition PDFs (Single or Multiple)
             </h2>
             <p className="mt-1 max-w-lg text-xs text-slate-500">
-              Extracts employee, project, required vs. issued quantities, and supervisor approvals.
-              Stock is reduced only upon explicit dispatch confirmation.
+              Extracts employee, project, and required vs. issued quantities. Review Print Preview
+              and click Submit to post directly.
             </p>
             <label className="mt-4 inline-flex h-10 cursor-pointer items-center gap-2 rounded-lg bg-[#0B2E59] px-4 text-xs font-semibold text-white hover:bg-[#12417A]">
               <FileText className="h-4 w-4" />
@@ -2272,25 +2557,23 @@ export function OutwardStockView({
                   onClick={() => handlePostExtractedDispatch(docIdx, false)}
                   className="h-9 rounded-lg border border-slate-300 px-4 text-xs font-medium text-slate-700 hover:bg-slate-50 whitespace-nowrap"
                 >
-                  Save Pending Requisition
+                  Save Draft
                 </button>
-                {canApprove && (
-                  <button
-                    type="button"
-                    disabled={saving || !docLocationId || docHasOverLimit}
-                    title={
-                      !docLocationId
-                        ? 'Select a Receiving Location first'
-                        : docHasOverLimit
-                          ? 'Insufficient stock at selected location'
-                          : undefined
-                    }
-                    onClick={() => handlePostExtractedDispatch(docIdx, true)}
-                    className="h-9 rounded-lg bg-[#0B2E59] px-4 text-xs font-semibold text-white hover:bg-[#12417A] whitespace-nowrap disabled:cursor-not-allowed disabled:opacity-50"
-                  >
-                    Approve &amp; Dispatch Now
-                  </button>
-                )}
+                <button
+                  type="button"
+                  disabled={saving || !docLocationId || docHasOverLimit}
+                  title={
+                    !docLocationId
+                      ? 'Select a Receiving Location first'
+                      : docHasOverLimit
+                        ? 'Insufficient stock at selected location'
+                        : 'Open print preview before posting'
+                  }
+                  onClick={() => handlePostExtractedDispatch(docIdx, true)}
+                  className="h-9 rounded-lg bg-[#0B2E59] px-4 text-xs font-semibold text-white hover:bg-[#12417A] whitespace-nowrap disabled:cursor-not-allowed disabled:opacity-50"
+                >
+                  Approve &amp; Confirm Dispatch
+                </button>
               </div>
             </div>
             );
@@ -3004,30 +3287,28 @@ export function OutwardStockView({
                 {saving && cannotDirectDispatch
                   ? 'Saving...'
                   : totalPlannedTransfers > 0
-                    ? `Submit Pending & Create ${totalPlannedTransfers} Transfer${totalPlannedTransfers === 1 ? '' : 's'}`
-                    : 'Submit Pending Requisition'}
+                    ? `Save Draft & Post ${totalPlannedTransfers} Transfer${totalPlannedTransfers === 1 ? '' : 's'}`
+                    : 'Save as Draft'}
               </button>
-              {canApprove && (
-                <button
-                  type="button"
-                  disabled={saving || !locationId || cannotDirectDispatch}
-                  title={
-                    !locationId
-                      ? 'Select a Receiving Location first'
-                      : cannotDirectDispatch
-                        ? 'Unavailable while stock at selected location is insufficient or transfers are pending receipt'
-                        : undefined
-                  }
-                  onClick={() => handleManualSubmit(true)}
-                  className={`h-10 shrink-0 rounded-lg px-4 text-xs font-semibold whitespace-nowrap disabled:cursor-not-allowed disabled:opacity-50 ${
-                    cannotDirectDispatch
-                      ? 'border border-slate-300 bg-slate-100 text-slate-500'
-                      : 'bg-[#0B2E59] text-white hover:bg-[#12417A]'
-                  }`}
-                >
-                  {saving && !cannotDirectDispatch ? 'Dispatching...' : 'Approve & Confirm Dispatch'}
-                </button>
-              )}
+              <button
+                type="button"
+                disabled={saving || !locationId || cannotDirectDispatch}
+                title={
+                  !locationId
+                    ? 'Select a Receiving Location first'
+                    : cannotDirectDispatch
+                      ? 'Unavailable while stock at selected location is insufficient'
+                      : 'Open Print Preview before posting'
+                }
+                onClick={() => handleManualSubmit(true)}
+                className={`h-10 shrink-0 rounded-lg px-4 text-xs font-semibold whitespace-nowrap disabled:cursor-not-allowed disabled:opacity-50 ${
+                  cannotDirectDispatch
+                    ? 'border border-slate-300 bg-slate-100 text-slate-500'
+                    : 'bg-[#0B2E59] text-white hover:bg-[#12417A]'
+                }`}
+              >
+                {saving && !cannotDirectDispatch ? 'Posting...' : 'Approve and Confirm Dispatch'}
+              </button>
             </div>
           </div>
         </section>
@@ -3137,7 +3418,7 @@ export function OutwardStockView({
                     </span>
                     {flashConfirmation.syncStatus !== 'synced' &&
                       canCreate &&
-                      flashConfirmation.workflowStatusLabel !== 'Transfers Pending Approval' && (
+                      flashConfirmation.workflowStatusLabel !== 'Transfers Posted' && (
                       <button
                         type="button"
                         disabled={retryingSyncKey !== null || syncingSheet}
@@ -3258,17 +3539,13 @@ export function OutwardStockView({
               <span className="font-mono font-semibold text-slate-700 tabular-nums">
                 {db.outwardsStock.length}
               </span>{' '}
-              · Pending Approval:{' '}
-              <span className="font-mono font-semibold text-amber-700 tabular-nums">
-                {registerCounts.pendingApproval}
-              </span>{' '}
-              · Approved:{' '}
-              <span className="font-mono font-semibold text-[#1E3A8A] tabular-nums">
-                {registerCounts.approvedAwaiting}
-              </span>{' '}
-              · Dispatched:{' '}
+              · Posted:{' '}
               <span className="font-mono font-semibold text-emerald-700 tabular-nums">
-                {registerCounts.dispatched}
+                {registerCounts.posted}
+              </span>{' '}
+              · Draft:{' '}
+              <span className="font-mono font-semibold text-amber-700 tabular-nums">
+                {registerCounts.draft}
               </span>
             </p>
           </div>
@@ -3314,10 +3591,8 @@ export function OutwardStockView({
               onChange={(val) => setStatusFilter((val || 'all') as typeof statusFilter)}
               options={[
                 { value: 'all', label: 'All Statuses' },
-                { value: 'pending', label: 'Pending Approval' },
-                { value: 'approved', label: 'Approved (Awaiting Dispatch)' },
-                { value: 'dispatched', label: 'Dispatched' },
-                { value: 'rejected', label: 'Rejected' },
+                { value: 'posted', label: 'Posted' },
+                { value: 'draft', label: 'Draft' },
                 { value: 'cancelled', label: 'Cancelled' },
                 { value: 'unsynced', label: 'Sync Pending / Failed' },
               ]}
@@ -3447,25 +3722,6 @@ export function OutwardStockView({
                 </th>
                 <th
                   aria-sort={
-                    sortField === 'approvalStatus'
-                      ? sortDir === 'asc'
-                        ? 'ascending'
-                        : 'descending'
-                      : 'none'
-                  }
-                  className="py-2.5 pr-3 font-medium whitespace-nowrap"
-                >
-                  <button
-                    type="button"
-                    onClick={() => handleSort('approvalStatus')}
-                    className="inline-flex items-center gap-1 hover:text-[#0B2E59]"
-                  >
-                    <span>Approval Status</span>
-                    <ArrowUpDown className="h-3 w-3 opacity-60" />
-                  </button>
-                </th>
-                <th
-                  aria-sort={
                     sortField === 'dispatchStatus'
                       ? sortDir === 'asc'
                         ? 'ascending'
@@ -3479,7 +3735,7 @@ export function OutwardStockView({
                     onClick={() => handleSort('dispatchStatus')}
                     className="inline-flex items-center gap-1 hover:text-[#0B2E59]"
                   >
-                    <span>Dispatch Status</span>
+                    <span>Status</span>
                     <ArrowUpDown className="h-3 w-3 opacity-60" />
                   </button>
                 </th>
@@ -3501,7 +3757,7 @@ export function OutwardStockView({
                     onClick={() => handleSort('enteredBy')}
                     className="inline-flex items-center gap-1 hover:text-[#0B2E59]"
                   >
-                    <span>Entered By</span>
+                    <span>Posted By</span>
                     <ArrowUpDown className="h-3 w-3 opacity-60" />
                   </button>
                 </th>
@@ -3670,30 +3926,22 @@ export function OutwardStockView({
                       {row.dispatchDate || '—'}
                     </td>
                     <td className="py-2.5 pr-3 whitespace-nowrap">
-                      <span
-                        className={`font-medium ${
-                          row.approvalStatus === 'Approved'
-                            ? 'text-emerald-700'
-                            : row.approvalStatus === 'Rejected'
-                              ? 'text-red-700'
-                              : 'text-amber-700'
-                        }`}
-                      >
-                        {formatApprovalStatusLabel(row.approvalStatus)}
-                      </span>
-                    </td>
-                    <td className="py-2.5 pr-3 whitespace-nowrap">
-                      <span
-                        className={`font-medium ${
-                          row.dispatchStatus === 'Dispatched'
-                            ? 'text-emerald-700'
-                            : row.dispatchStatus === 'Cancelled'
-                              ? 'text-slate-400'
-                              : 'text-amber-700'
-                        }`}
-                      >
-                        {row.dispatchStatus}
-                      </span>
+                      {(() => {
+                        const displaySt = formatOutwardDisplayStatus(row);
+                        return (
+                          <span
+                            className={`font-semibold ${
+                              displaySt === 'Posted'
+                                ? 'text-emerald-700'
+                                : displaySt === 'Cancelled'
+                                  ? 'text-slate-400'
+                                  : 'text-amber-700'
+                            }`}
+                          >
+                            {displaySt}
+                          </span>
+                        );
+                      })()}
                     </td>
                     <td className="py-2.5 pr-3 whitespace-nowrap text-[11px]">
                       {isOpenIssue ? (
@@ -3745,9 +3993,13 @@ export function OutwardStockView({
                     </td>
                     <td
                       className="py-2.5 pr-3 text-slate-600 whitespace-nowrap"
-                      title={modifiedHint}
+                      title={
+                        [row.postedByEmail || row.createdByEmail, modifiedHint]
+                          .filter(Boolean)
+                          .join(' · ') || undefined
+                      }
                     >
-                      {row.enteredBy || '—'}
+                      {row.postedBy || row.enteredBy || '—'}
                     </td>
                     <td className="py-2.5 pr-3 whitespace-nowrap" title={rowSyncTitle}>
                       <span
@@ -3783,35 +4035,6 @@ export function OutwardStockView({
                         </button>
                         {canCreate && (
                           <>
-                            {canApprove &&
-                              row.approvalStatus === 'Pending' &&
-                              row.dispatchStatus !== 'Cancelled' && (
-                                <>
-                                  <button
-                                    type="button"
-                                    onClick={() => handleOutwardAction(row.issueNumber, 'approve')}
-                                    aria-label={`Approve ${row.issueNumber}`}
-                                    className="inline-flex items-center gap-1 rounded-md border border-[#1E3A8A] px-2 py-1 text-[11px] font-medium text-[#1E3A8A] hover:bg-blue-50"
-                                  >
-                                    <CheckCircle2 className="h-3 w-3" />
-                                    Approve
-                                  </button>
-                                  <button
-                                    type="button"
-                                    onClick={() =>
-                                      setPendingConfirm({
-                                        issueNumber: row.issueNumber,
-                                        action: 'reject',
-                                      })
-                                    }
-                                    aria-label={`Reject ${row.issueNumber}`}
-                                    className="inline-flex items-center gap-1 rounded border border-red-300 px-2 py-1 text-[11px] text-red-700 hover:bg-red-50"
-                                  >
-                                    <XCircle className="h-3 w-3" />
-                                    Reject
-                                  </button>
-                                </>
-                              )}
                             {isOpenIssue && uncoveredRowShortage > 1e-6 && (
                               <button
                                 type="button"
@@ -3826,22 +4049,21 @@ export function OutwardStockView({
                               </button>
                             )}
                             {row.dispatchStatus === 'Draft' &&
-                              row.approvalStatus !== 'Rejected' &&
-                              (row.approvalStatus === 'Approved' || canApprove) && (
+                              row.approvalStatus !== 'Rejected' && (
                                 <button
                                   type="button"
                                   disabled={dispatchBlockedByStock}
                                   title={
                                     dispatchBlockedByStock
-                                      ? `Insufficient stock (available ${currentAvail} ${displayUnit}, issued ${row.issuedQuantity} ${displayUnit}). Receive linked transfers first.`
-                                      : undefined
+                                      ? `Insufficient stock (available ${currentAvail} ${displayUnit}, issued ${row.issuedQuantity} ${displayUnit}). Transfer stock first.`
+                                      : 'Open Print Preview & Post directly'
                                   }
-                                  onClick={() => handleOutwardAction(row.issueNumber, 'dispatch')}
-                                  aria-label={`Dispatch ${row.issueNumber}`}
-                                  className="inline-flex items-center gap-1 rounded-md bg-[#0B2E59] px-2 py-1 text-[11px] font-semibold text-white hover:bg-[#12417A] disabled:cursor-not-allowed disabled:bg-slate-200 disabled:text-slate-500"
+                                  onClick={() => openRowPostingPreview(row)}
+                                  aria-label={`Post ${row.issueNumber}`}
+                                  className="inline-flex items-center gap-1 rounded-md bg-[#0B2E59] px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-[#12417A] disabled:cursor-not-allowed disabled:bg-slate-200 disabled:text-slate-500"
                                 >
                                   <Send className="h-3 w-3" />
-                                  Dispatch
+                                  Post / Preview
                                 </button>
                               )}
                             <button
@@ -4141,10 +4363,10 @@ export function OutwardStockView({
           >
             <div className="w-full max-w-md rounded-2xl border border-slate-200/90 bg-white p-6 space-y-4">
               <h2 className="text-base font-semibold text-[#0B2E59]">
-                Confirm {pendingConfirm.action === 'reject' ? 'Rejection' : 'Cancellation'}
+                Confirm Cancellation
               </h2>
               <p className="text-xs text-slate-600">
-                Confirm {pendingConfirm.action === 'reject' ? 'rejecting' : 'cancelling'} material issue{' '}
+                Confirm cancelling material issue{' '}
                 <span className="font-mono font-semibold text-slate-900">
                   {pendingConfirm.issueNumber}
                 </span>
@@ -4199,7 +4421,7 @@ export function OutwardStockView({
                   }}
                   className="h-9 rounded-lg bg-red-600 px-4 text-xs font-medium text-white hover:bg-red-700"
                 >
-                  Confirm {pendingConfirm.action === 'reject' ? 'Reject' : 'Cancel'}
+                  Confirm Cancel
                 </button>
               </div>
             </div>
@@ -4247,6 +4469,18 @@ export function OutwardStockView({
       <RequisitionFormModal
         data={requisitionModalData}
         onClose={() => setRequisitionModalData(null)}
+      />
+      <TransactionPrintPreviewModal
+        data={postingPreview}
+        submitting={saving}
+        error={postingPreviewError}
+        onBack={() => {
+          if (saving) return;
+          pendingPostActionRef.current = null;
+          setPostingPreview(null);
+          setPostingPreviewError(null);
+        }}
+        onSubmit={handleConfirmPostingPreview}
       />
       <QuickAddEmployeeModal
         open={quickAddEmpOpen}

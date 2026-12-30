@@ -559,6 +559,35 @@ function getHttpErrorStatus(err: unknown, fallback = 400): number {
   return typeof code === 'number' && code >= 400 && code < 600 ? code : fallback;
 }
 
+const RECENT_CLIENT_REQUESTS = new Map<string, number>();
+const CLIENT_REQUEST_TTL_MS = 10 * 60 * 1000;
+
+function pruneRecentClientRequests(nowMs: number) {
+  for (const [k, exp] of RECENT_CLIENT_REQUESTS.entries()) {
+    if (exp <= nowMs) RECENT_CLIENT_REQUESTS.delete(k);
+  }
+}
+
+function claimClientRequestId(scope: string, userId: string, rawKey: unknown): string | null {
+  const clean = String(rawKey || '').trim();
+  if (!clean) return null;
+  const nowMs = Date.now();
+  pruneRecentClientRequests(nowMs);
+  const key = `${scope}:${userId}:${clean.slice(0, 100)}`;
+  if (RECENT_CLIENT_REQUESTS.has(key)) {
+    throw createHttpError(
+      'Duplicate submission blocked. This transaction has already been submitted.',
+      409,
+    );
+  }
+  RECENT_CLIENT_REQUESTS.set(key, nowMs + CLIENT_REQUEST_TTL_MS);
+  return key;
+}
+
+function releaseClientRequestId(key: string | null) {
+  if (key) RECENT_CLIENT_REQUESTS.delete(key);
+}
+
 function isValidIsoDateOrEmpty(raw: unknown): boolean {
   const clean = String(raw || '').trim();
   if (!clean) return true;
@@ -3821,6 +3850,7 @@ async function startServer() {
           receivedDate?: string;
           documentLink?: string;
           confirmDispatchNow?: boolean;
+          clientRequestId?: string;
           adminOverrideRequested?: boolean;
           remarks?: string;
           lines: Array<{
@@ -3874,22 +3904,23 @@ async function startServer() {
           email: req.sessionUser!.email,
         };
 
-        const persisted = await runWithDbLock((db) => {
+        const reqClaimKey = claimClientRequestId('outward_create', operator.userId, body.clientRequestId);
+        let persisted;
+        try {
+        persisted = await runWithDbLock((db) => {
           const project = db.projects.find((p) => p.projectId === projId);
           if (!project) throw createHttpError('Selected project not found in Project Master.', 400);
           const loc = resolveActiveLocation(db, body.locationId, 'Receiving Location');
           const emp = db.employees.find((e) => e.employeeId === empId);
           if (!emp) throw createHttpError('Selected employee not found in Employee Master.', 400);
 
-          const canDirectApproveAndDispatch =
-            operator.role === 'Administrator' || operator.role === 'Approver';
           const hasAnyTransferAllocations = body.lines.some(
             (l) => Array.isArray(l.transferAllocations) && l.transferAllocations.length > 0,
           );
-          const shouldDispatch = Boolean(body.confirmDispatchNow) && canDirectApproveAndDispatch;
+          const shouldDispatch = Boolean(body.confirmDispatchNow);
           if (shouldDispatch && hasAnyTransferAllocations) {
             throw createHttpError(
-              'Cannot dispatch immediately while inter-project stock transfers are attached. Submit as a Pending Requisition first, wait for receipt confirmation, and then dispatch.',
+              'Save the requisition with shortage transfers first, or post the transfer before issuing.',
               400,
             );
           }
@@ -4064,20 +4095,24 @@ async function startServer() {
                   sourceAvailableQty: alloc.closingStock,
                   transferQuantity: alloc.transferQuantity,
                   unit: item.unit,
-                  status: 'Pending Approval',
-                  dispatchedBy: '',
-                  dispatchDate: '',
-                  receivedBy: emp.employeeName,
-                  receivedDate: '',
-                  approvedBy: '',
-                  approvalDate: '',
+                  status: 'Received / Completed',
+                  dispatchedBy: operator.userName,
+                  dispatchDate: transferDate,
+                  receivedBy: operator.userName,
+                  receivedDate: transferDate,
+                  approvedBy: operator.userName,
+                  approvalDate: transferDate,
+                  postedBy: operator.userName,
+                  postedByEmail: operator.email,
+                  postedAt: now,
                   submittedBy: operator.userName,
                   submittedAt: now,
                   documentLink: docLink,
                   remarks:
                     alloc.remarks ||
-                    `Auto-created for outward issue ${issueNumber} (shortage fulfilment)`,
+                    `Auto-posted for outward issue ${issueNumber} (shortage fulfilment)`,
                   createdBy: operator.userName,
+                  createdByEmail: operator.email,
                   createdAt: now,
                   relatedIssueNumber: issueNumber,
                   sheetSyncStatus: 'pending',
@@ -4110,6 +4145,10 @@ async function startServer() {
               documentLink: docLink,
               enteredBy: operator.userName,
               entryTimestamp: now,
+              createdByEmail: operator.email,
+              postedBy: shouldDispatch ? operator.userName : undefined,
+              postedByEmail: shouldDispatch ? operator.email : undefined,
+              postedAt: shouldDispatch ? now : undefined,
               remarks: String(line.remarks ?? body.remarks ?? '').trim(),
               locationId: loc.locationId,
               locationName: loc.locationName,
@@ -4138,23 +4177,24 @@ async function startServer() {
           }
 
           const createdTransferNumbers = createdTransfers.map((t) => t.transferNumber);
+          const actorTag = `${operator.userName}${operator.email ? ` <${operator.email}>` : ''}`;
           appendAuditLog(db, {
             userId: operator.userId,
             userName: operator.userName,
-            action: shouldDispatch ? 'DISPATCH_MATERIAL' : 'CREATE_REQUISITION_DRAFT',
+            action: shouldDispatch ? 'POST_MATERIAL_ISSUE' : 'CREATE_REQUISITION_DRAFT',
             entityType: 'OutwardsStock',
             entityId: created[0].issueNumber,
-            details: `${shouldDispatch ? 'Dispatched' : 'Created pending requisition'} ${batchRequisitionNo} (${created.length} line(s)) for ${project.projectName} to ${emp.employeeName}${createdTransferNumbers.length > 0 ? ` · Linked transfers: ${createdTransferNumbers.join(', ')}` : ''}`,
+            details: `${shouldDispatch ? 'Posted' : 'Saved draft'} ${batchRequisitionNo} (${created.map((e) => e.issueNumber).join(', ')}) for ${project.projectName} to ${emp.employeeName} · Status: ${shouldDispatch ? 'Posted' : 'Draft'} · By: ${actorTag}${createdTransferNumbers.length > 0 ? ` · Linked transfers: ${createdTransferNumbers.join(', ')}` : ''}`,
           });
 
           for (const trf of createdTransfers) {
             appendAuditLog(db, {
               userId: operator.userId,
               userName: operator.userName,
-              action: 'CREATE_TRANSFER',
+              action: 'POST_TRANSFER',
               entityType: 'InterProjectTransfer',
               entityId: trf.transferNumber,
-              details: `Auto-created ${trf.transferNumber} (Pending Approval) for ${trf.relatedIssueNumber}: ${trf.transferQuantity} ${trf.unit} of ${trf.itemCode} — ${trf.itemName}${trf.variantSku ? ` [${trf.variantSku}]` : ''} from ${trf.sourceProjectId} to ${trf.destinationProjectId}`,
+              details: `Auto-posted ${trf.transferNumber} (Posted) for ${trf.relatedIssueNumber}: ${trf.transferQuantity} ${trf.unit} of ${trf.itemCode} — ${trf.itemName}${trf.variantSku ? ` [${trf.variantSku}]` : ''} from ${trf.sourceProjectId} to ${trf.destinationProjectId} · By: ${actorTag}`,
             });
           }
 
@@ -4170,6 +4210,10 @@ async function startServer() {
             spreadsheetId: db.settings.spreadsheetId || STOCK_SPREADSHEET_ID,
           };
         });
+        } catch (dbErr) {
+          releaseClientRequestId(reqClaimKey);
+          throw dbErr;
+        }
 
         const syncOutcome = await syncOutwardsToGas({
           gasUrl: persisted.gasUrl,
@@ -4376,18 +4420,26 @@ async function startServer() {
           dispatchDate,
           receivedDate,
           remarks,
+          clientRequestId,
           adminOverrideRequested,
         } = (req.body || {}) as {
-          action: 'approve' | 'reject' | 'dispatch' | 'cancel';
+          action: 'post' | 'dispatch' | 'approve' | 'reject' | 'cancel';
           issuedQuantity?: number;
           dispatchDate?: string;
           receivedDate?: string;
           remarks?: string;
+          clientRequestId?: string;
           adminOverrideRequested?: boolean;
         };
 
-        if (!['approve', 'reject', 'dispatch', 'cancel'].includes(String(action))) {
-          res.status(400).json({ error: 'Action must be approve, reject, dispatch, or cancel.' });
+        if (action === 'approve' || action === 'reject') {
+          res.status(400).json({
+            error: 'Approval workflow has been removed. Use direct posting (Print Preview → Submit) instead.',
+          });
+          return;
+        }
+        if (!['post', 'dispatch', 'cancel'].includes(String(action))) {
+          res.status(400).json({ error: 'Action must be post, dispatch, or cancel.' });
           return;
         }
         if (!isValidIsoDateOrEmpty(dispatchDate) || !isValidIsoDateOrEmpty(receivedDate)) {
@@ -4401,24 +4453,17 @@ async function startServer() {
           role: req.sessionUser!.role,
           email: req.sessionUser!.email,
         };
+        const isPostAction = action === 'post' || action === 'dispatch';
+        const actClaimKey = claimClientRequestId(`outward_action:${issueNumber}`, operator.userId, clientRequestId);
 
-        const persisted = await runWithDbLock((db) => {
+        let persisted;
+        try {
+        persisted = await runWithDbLock((db) => {
           const entry = db.outwardsStock.find((o) => o.issueNumber === issueNumber);
           if (!entry) throw createHttpError('Outward issue record not found.', 404);
 
-          if (
-            (action === 'approve' || action === 'reject') &&
-            operator.role !== 'Approver' &&
-            operator.role !== 'Administrator'
-          ) {
-            throw createHttpError(
-              'Only Approvers or Administrators can approve/reject requisitions.',
-              403,
-            );
-          }
-
           if (action === 'cancel' && entry.dispatchStatus === 'Dispatched' && operator.role !== 'Administrator') {
-            throw createHttpError('Only Administrators can reverse/cancel a dispatched issue.', 403);
+            throw createHttpError('Only Administrators can reverse/cancel a posted issue.', 403);
           }
 
           let nextIssuedQty = entry.issuedQuantity;
@@ -4433,39 +4478,16 @@ async function startServer() {
             nextIssuedQty = parsedIss;
           }
 
-          if (action === 'approve') {
-            if (entry.approvalStatus === 'Rejected' || entry.dispatchStatus === 'Cancelled') {
-              throw createHttpError('Cannot approve a rejected or cancelled requisition.', 400);
-            }
-            if (entry.dispatchStatus === 'Dispatched') {
-              throw createHttpError(`Issue ${entry.issueNumber} is already Dispatched.`, 400);
-            }
-            entry.issuedQuantity = nextIssuedQty;
-            entry.approvalStatus = 'Approved';
-            entry.approvedBy = operator.userName;
-          } else if (action === 'reject') {
-            if (entry.dispatchStatus === 'Dispatched') {
-              throw createHttpError('Cannot reject an already dispatched issue. Cancel it instead.', 400);
-            }
-            entry.approvalStatus = 'Rejected';
-            entry.dispatchStatus = 'Cancelled';
-            entry.approvedBy = operator.userName;
-          } else if (action === 'dispatch') {
+          const now = new Date().toISOString();
+          if (isPostAction) {
             if (entry.approvalStatus === 'Rejected') {
-              throw createHttpError('Cannot dispatch a rejected requisition.', 400);
+              throw createHttpError('Cannot post a cancelled/rejected issue.', 400);
             }
             if (entry.dispatchStatus === 'Cancelled') {
-              throw createHttpError('Cannot dispatch a cancelled requisition.', 400);
+              throw createHttpError('Cannot post a cancelled issue.', 400);
             }
             if (entry.dispatchStatus === 'Dispatched') {
-              throw createHttpError(`Issue ${entry.issueNumber} is already Dispatched.`, 400);
-            }
-            if (
-              entry.approvalStatus === 'Pending' &&
-              operator.role !== 'Approver' &&
-              operator.role !== 'Administrator'
-            ) {
-              throw createHttpError('Requisition must be approved by an Approver before dispatch.', 403);
+              throw createHttpError(`Issue ${entry.issueNumber} is already Posted.`, 400);
             }
             const entryLocResolved = resolveEntryLocation(entry, db.locations || []);
             if (entryLocResolved.isUnspecified) {
@@ -4497,17 +4519,18 @@ async function startServer() {
               userRole: operator.role,
               locationLabel: stock.location.locationName,
             });
-            if (!check.valid) throw createHttpError(check.reason || 'Dispatch blocked.', 400);
+            if (!check.valid) throw createHttpError(check.reason || 'Posting blocked.', 400);
 
-            if (entry.approvalStatus === 'Pending') {
-              entry.approvalStatus = 'Approved';
-              entry.approvedBy = operator.userName;
-            }
+            entry.approvalStatus = 'Approved';
+            entry.approvedBy = operator.userName;
             entry.locationId = locCheck.locationId;
             entry.locationName = locCheck.locationName;
             entry.issuedQuantity = nextIssuedQty;
             entry.dispatchStatus = 'Dispatched';
-            entry.dispatchDate = String(dispatchDate || '').trim() || new Date().toISOString().slice(0, 10);
+            entry.dispatchDate = String(dispatchDate || '').trim() || now.slice(0, 10);
+            entry.postedBy = operator.userName;
+            entry.postedByEmail = operator.email;
+            entry.postedAt = now;
             if (receivedDate !== undefined) entry.receivedDate = String(receivedDate).trim();
           } else if (action === 'cancel') {
             entry.dispatchStatus = 'Cancelled';
@@ -4515,18 +4538,19 @@ async function startServer() {
 
           if (remarks !== undefined) entry.remarks = String(remarks);
           entry.modifiedBy = operator.userName;
-          entry.modificationTime = new Date().toISOString();
+          entry.modificationTime = now;
           entry.sheetSyncStatus = 'pending';
           db.stockSummary = buildStockSummaryRows(db);
           const logLoc = resolveEntryLocation(entry, db.locations || []);
+          const actorTag = `${operator.userName}${operator.email ? ` <${operator.email}>` : ''}`;
 
           appendAuditLog(db, {
             userId: operator.userId,
             userName: operator.userName,
-            action: `OUTWARD_${action.toUpperCase()}`,
+            action: isPostAction ? 'POST_MATERIAL_ISSUE' : `OUTWARD_${action.toUpperCase()}`,
             entityType: 'OutwardsStock',
             entityId: entry.issueNumber,
-            details: `${action} on ${entry.issueNumber} (${entry.itemName}, qty: ${entry.issuedQuantity}) at Location: ${logLoc.locationName}${logLoc.locationId ? ` (${logLoc.locationId})` : ''}`,
+            details: `${isPostAction ? 'Posted' : action} ${entry.issueNumber} (${entry.itemName}, qty: ${entry.issuedQuantity}) at ${logLoc.locationName}${logLoc.locationId ? ` (${logLoc.locationId})` : ''} · Status: ${isPostAction ? 'Posted' : 'Cancelled'} · By: ${actorTag}`,
           });
 
           return {
@@ -4535,6 +4559,10 @@ async function startServer() {
             spreadsheetId: db.settings.spreadsheetId || STOCK_SPREADSHEET_ID,
           };
         });
+        } catch (dbErr) {
+          releaseClientRequestId(actClaimKey);
+          throw dbErr;
+        }
 
         const syncOutcome = await syncOutwardsToGas({
           gasUrl: persisted.gasUrl,
@@ -4542,7 +4570,7 @@ async function startServer() {
           operator,
           mode: 'action',
           actionPayload: {
-            action,
+            action: isPostAction ? 'dispatch' : action,
             issuedQuantity: persisted.entry.issuedQuantity,
             dispatchDate: persisted.entry.dispatchDate || undefined,
             receivedDate: persisted.entry.receivedDate || undefined,
@@ -4735,21 +4763,25 @@ async function startServer() {
               sourceAvailableQty: alloc.closingStock,
               transferQuantity: alloc.transferQuantity,
               unit,
-              status: 'Pending Approval',
-              dispatchedBy: '',
-              dispatchDate: '',
-              receivedBy: issue.employeeName || '',
-              receivedDate: '',
-              approvedBy: '',
-              approvalDate: '',
+              status: 'Received / Completed',
+              dispatchedBy: operator.userName,
+              dispatchDate: transferDate,
+              receivedBy: operator.userName,
+              receivedDate: transferDate,
+              approvedBy: operator.userName,
+              approvalDate: transferDate,
+              postedBy: operator.userName,
+              postedByEmail: operator.email,
+              postedAt: now,
               submittedBy: operator.userName,
               submittedAt: now,
               documentLink: issue.documentLink || '',
               remarks:
                 alloc.remarks ||
                 sharedRemarks ||
-                `Auto-created for outward issue ${issue.issueNumber} (shortage fulfilment)`,
+                `Auto-posted for outward issue ${issue.issueNumber} (shortage fulfilment)`,
               createdBy: operator.userName,
+              createdByEmail: operator.email,
               createdAt: now,
               relatedIssueNumber: issue.issueNumber,
               sheetSyncStatus: 'pending',
@@ -4762,14 +4794,15 @@ async function startServer() {
           db.stockSummary = buildStockSummaryRows(db);
 
           const transferNumbers = createdEntries.map((e) => e.transferNumber);
+          const actorTag = `${operator.userName}${operator.email ? ` <${operator.email}>` : ''}`;
           for (const entry of createdEntries) {
             appendAuditLog(db, {
               userId: operator.userId,
               userName: operator.userName,
-              action: 'CREATE_TRANSFER',
+              action: 'POST_TRANSFER',
               entityType: 'InterProjectTransfer',
               entityId: entry.transferNumber,
-              details: `Auto-created ${entry.transferNumber} (Pending Approval) for ${issue.issueNumber}: ${entry.transferQuantity} ${entry.unit} of ${entry.itemCode} — ${entry.itemName}${entry.variantSku ? ` [${entry.variantSku}]` : ''} from ${entry.sourceProjectId} to ${entry.destinationProjectId}`,
+              details: `Auto-posted ${entry.transferNumber} (Posted) for ${issue.issueNumber}: ${entry.transferQuantity} ${entry.unit} of ${entry.itemCode} — ${entry.itemName}${entry.variantSku ? ` [${entry.variantSku}]` : ''} from ${entry.sourceProjectId} to ${entry.destinationProjectId} · By: ${actorTag}`,
             });
           }
           appendAuditLog(db, {
@@ -5212,7 +5245,9 @@ async function startServer() {
           remarks?: string;
           documentLink?: string;
           relatedIssueNumber?: string;
+          postNow?: boolean;
           submitForApproval?: boolean;
+          clientRequestId?: string;
           lines?: Array<{
             itemId?: string;
             variantId?: string;
@@ -5227,7 +5262,7 @@ async function startServer() {
         const destinationProjectId = String(body.destinationProjectId || '').trim();
         const documentLink = String(body.documentLink || '').trim();
         const relatedIssueNumber = String(body.relatedIssueNumber || '').trim().slice(0, 80);
-        const submitForApproval = Boolean(body.submitForApproval);
+        const postNow = Boolean(body.postNow) || Boolean(body.submitForApproval);
         const headerRemarks = String(body.remarks || '').trim();
         const dispatchedBy = String(body.dispatchedBy || '').trim();
         const receivedBy = String(body.receivedBy || '').trim();
@@ -5264,7 +5299,10 @@ async function startServer() {
           return;
         }
 
-        const persisted = await runWithDbLock((db) => {
+        const trfClaimKey = claimClientRequestId('transfer_create', operator.userId, body.clientRequestId);
+        let persisted;
+        try {
+        persisted = await runWithDbLock((db) => {
           db.interProjectTransfers = Array.isArray(db.interProjectTransfers)
             ? db.interProjectTransfers
             : [];
@@ -5416,7 +5454,7 @@ async function startServer() {
           }
 
           const now = new Date().toISOString();
-          const initialStatus = submitForApproval ? 'Pending Approval' : 'Draft';
+          const initialStatus = postNow ? 'Received / Completed' : 'Draft';
           const safeDocHref = getSafeDocumentHref(documentLink) || '';
           const numberPool = db.interProjectTransfers.map((t) => t.transferNumber);
           const createdEntries: InterProjectTransferEntry[] = [];
@@ -5448,17 +5486,21 @@ async function startServer() {
               transferQuantity: Number(rl.transferQuantity.toFixed(4)),
               unit: rl.item.unit,
               status: initialStatus,
-              dispatchedBy,
-              dispatchDate: '',
-              receivedBy,
-              receivedDate: '',
-              approvedBy: '',
-              approvalDate: '',
-              submittedBy: submitForApproval ? operator.userName : undefined,
-              submittedAt: submitForApproval ? now : undefined,
+              dispatchedBy: postNow ? dispatchedBy || operator.userName : dispatchedBy,
+              dispatchDate: postNow ? transferDate : '',
+              receivedBy: postNow ? receivedBy || operator.userName : receivedBy,
+              receivedDate: postNow ? transferDate : '',
+              approvedBy: postNow ? operator.userName : '',
+              approvalDate: postNow ? transferDate : '',
+              postedBy: postNow ? operator.userName : undefined,
+              postedByEmail: postNow ? operator.email : undefined,
+              postedAt: postNow ? now : undefined,
+              submittedBy: postNow ? operator.userName : undefined,
+              submittedAt: postNow ? now : undefined,
               documentLink: safeDocHref,
               remarks: rl.remarks,
               createdBy: operator.userName,
+              createdByEmail: operator.email,
               createdAt: now,
               relatedIssueNumber: relatedIssueNumber || undefined,
               sheetSyncStatus: 'pending',
@@ -5486,15 +5528,16 @@ async function startServer() {
             }
           }
           db.stockSummary = buildStockSummaryRows(db);
+          const actorTag = `${operator.userName}${operator.email ? ` <${operator.email}>` : ''}`;
 
           for (const entry of createdEntries) {
             appendAuditLog(db, {
               userId: operator.userId,
               userName: operator.userName,
-              action: 'CREATE_TRANSFER',
+              action: postNow ? 'POST_TRANSFER' : 'CREATE_TRANSFER',
               entityType: 'InterProjectTransfer',
               entityId: entry.transferNumber,
-              details: `Created ${entry.transferNumber} (${initialStatus}): ${entry.transferQuantity} ${entry.unit} of ${entry.itemCode} — ${entry.itemName}${entry.variantSku ? ` [${entry.variantSku}]` : ''} from ${sourceProject.projectId} to ${destProject.projectId}${multi ? ` [Batch of ${createdEntries.length}]` : ''}`,
+              details: `${postNow ? 'Posted' : 'Created draft'} ${entry.transferNumber} (${postNow ? 'Posted' : 'Draft'}): ${entry.transferQuantity} ${entry.unit} of ${entry.itemCode} — ${entry.itemName}${entry.variantSku ? ` [${entry.variantSku}]` : ''} from ${sourceProject.projectId} (${srcLoc.locationName}) to ${destProject.projectId} (${dstLoc.locationName}) · By: ${actorTag}${multi ? ` [Batch of ${createdEntries.length}]` : ''}`,
             });
           }
 
@@ -5505,6 +5548,10 @@ async function startServer() {
             spreadsheetId: db.settings.spreadsheetId || STOCK_SPREADSHEET_ID,
           };
         });
+        } catch (dbErr) {
+          releaseClientRequestId(trfClaimKey);
+          throw dbErr;
+        }
 
         const syncOutcome = await syncTransfersToGas({
           gasUrl: persisted.gasUrl,
@@ -5634,12 +5681,18 @@ async function startServer() {
           receivedDate?: string;
           reason?: string;
           remarks?: string;
+          clientRequestId?: string;
         };
         const action = String(body.action || '').trim().toLowerCase() as TransferWorkflowAction;
+        if (action === 'approve' || action === 'reject') {
+          res.status(400).json({
+            error: 'Approval workflow has been removed. Use direct posting (Print Preview → Submit) instead.',
+          });
+          return;
+        }
         const validActions: TransferWorkflowAction[] = [
+          'post',
           'submit',
-          'approve',
-          'reject',
           'dispatch',
           'receive',
           'cancel',
@@ -5660,7 +5713,10 @@ async function startServer() {
           return;
         }
 
-        const persisted = await runWithDbLock((db) => {
+        const trfActClaimKey = claimClientRequestId(`transfer_action:${transferNumber}`, operator.userId, body.clientRequestId);
+        let persisted;
+        try {
+        persisted = await runWithDbLock((db) => {
           const entry = (db.interProjectTransfers || []).find(
             (t) => t.transferNumber === transferNumber,
           );
@@ -5668,10 +5724,11 @@ async function startServer() {
             throw createHttpError(`Transfer ${transferNumber} not found.`, 404);
           }
           const currentStatus = normalizeTransferStatus(entry.status);
-          const targetStatus = getTargetStatusForTransferAction(action);
+          const effectiveAction: TransferWorkflowAction = action === 'submit' ? 'post' : action;
+          const targetStatus = getTargetStatusForTransferAction(effectiveAction);
           if (!isValidTransferTransition(currentStatus, targetStatus)) {
             throw createHttpError(
-              `Cannot perform "${action}" on transfer ${transferNumber} while status is "${currentStatus}".`,
+              `Cannot perform "${effectiveAction}" on transfer ${transferNumber} while status is "${currentStatus}".`,
               409,
             );
           }
@@ -5679,7 +5736,11 @@ async function startServer() {
           const now = new Date().toISOString();
           const today = now.slice(0, 10);
 
-          if (action === 'submit' || action === 'approve' || action === 'dispatch') {
+          const needsSourceCheck =
+            effectiveAction === 'dispatch' ||
+            (effectiveAction === 'post' && currentStatus !== 'Dispatched / In Transit');
+
+          if (needsSourceCheck) {
             const stock = calculateProjectLocationItemStock({
               projectId: entry.sourceProjectId,
               locationIdOrName: entry.sourceLocationId || entry.sourceLocationName || '',
@@ -5700,27 +5761,33 @@ async function startServer() {
             entry.sourceAvailableQty = stock.closingStock;
           }
 
-          if (action === 'submit') {
-            entry.submittedBy = operator.userName;
-            entry.submittedAt = now;
-          } else if (action === 'approve') {
-            entry.approvedBy = operator.userName;
-            entry.approvalDate = today;
-          } else if (action === 'reject') {
-            const reason = String(body.reason || '').trim();
-            entry.rejectedBy = operator.userName;
-            entry.rejectedDate = today;
-            entry.rejectionReason = reason || undefined;
-            entry.statusReason = reason || undefined;
-          } else if (action === 'dispatch') {
+          if (effectiveAction === 'post') {
             entry.dispatchedBy =
               String(body.dispatchedBy || '').trim() || entry.dispatchedBy || operator.userName;
-            entry.dispatchDate = String(body.dispatchDate || '').trim() || today;
-          } else if (action === 'receive') {
+            entry.dispatchDate =
+              entry.dispatchDate || String(body.dispatchDate || '').trim() || entry.transferDate || today;
             entry.receivedBy =
               String(body.receivedBy || '').trim() || entry.receivedBy || operator.userName;
             entry.receivedDate = String(body.receivedDate || '').trim() || today;
-          } else if (action === 'cancel') {
+            entry.approvedBy = operator.userName;
+            entry.approvalDate = today;
+            entry.postedBy = operator.userName;
+            entry.postedByEmail = operator.email;
+            entry.postedAt = now;
+            entry.submittedBy = entry.submittedBy || operator.userName;
+            entry.submittedAt = entry.submittedAt || now;
+          } else if (effectiveAction === 'dispatch') {
+            entry.dispatchedBy =
+              String(body.dispatchedBy || '').trim() || entry.dispatchedBy || operator.userName;
+            entry.dispatchDate = String(body.dispatchDate || '').trim() || today;
+          } else if (effectiveAction === 'receive') {
+            entry.receivedBy =
+              String(body.receivedBy || '').trim() || entry.receivedBy || operator.userName;
+            entry.receivedDate = String(body.receivedDate || '').trim() || today;
+            entry.postedBy = entry.postedBy || operator.userName;
+            entry.postedByEmail = entry.postedByEmail || operator.email;
+            entry.postedAt = entry.postedAt || now;
+          } else if (effectiveAction === 'cancel') {
             const reason = String(body.reason || '').trim();
             entry.cancelledBy = operator.userName;
             entry.cancelledDate = today;
@@ -5730,9 +5797,10 @@ async function startServer() {
 
           if (body.remarks !== undefined && String(body.remarks).trim()) {
             const extra = String(body.remarks).trim();
-            entry.remarks = entry.remarks && action === 'receive' && !entry.remarks.includes(extra)
-              ? `${entry.remarks} | Receipt: ${extra}`
-              : extra;
+            entry.remarks =
+              entry.remarks && effectiveAction === 'receive' && !entry.remarks.includes(extra)
+                ? `${entry.remarks} | Receipt: ${extra}`
+                : extra;
           }
 
           entry.status = targetStatus;
@@ -5740,9 +5808,10 @@ async function startServer() {
           entry.modificationTime = now;
           entry.sheetSyncStatus = 'pending';
           db.stockSummary = buildStockSummaryRows(db);
+          const actorTag = `${operator.userName}${operator.email ? ` <${operator.email}>` : ''}`;
 
           const linkedNote =
-            action === 'receive' && entry.relatedIssueNumber
+            (effectiveAction === 'receive' || effectiveAction === 'post') && entry.relatedIssueNumber
               ? ` · Updated destination stock for linked outward issue ${entry.relatedIssueNumber}`
               : entry.relatedIssueNumber
                 ? ` · For ${entry.relatedIssueNumber}`
@@ -5751,10 +5820,10 @@ async function startServer() {
           appendAuditLog(db, {
             userId: operator.userId,
             userName: operator.userName,
-            action: `${action.toUpperCase()}_TRANSFER`,
+            action: `${effectiveAction.toUpperCase()}_TRANSFER`,
             entityType: 'InterProjectTransfer',
             entityId: transferNumber,
-            details: `${transferNumber}: ${currentStatus} -> ${targetStatus} (${entry.transferQuantity} ${entry.unit}, ${entry.sourceProjectId} -> ${entry.destinationProjectId})${entry.statusReason ? ` · Reason: ${entry.statusReason}` : ''}${linkedNote}`,
+            details: `${transferNumber}: ${currentStatus} -> ${targetStatus === 'Received / Completed' ? 'Posted' : targetStatus} (${entry.transferQuantity} ${entry.unit}, ${entry.sourceProjectId} -> ${entry.destinationProjectId})${entry.statusReason ? ` · Reason: ${entry.statusReason}` : ''}${linkedNote} · By: ${actorTag}`,
           });
 
           return {
@@ -5763,6 +5832,10 @@ async function startServer() {
             spreadsheetId: db.settings.spreadsheetId || STOCK_SPREADSHEET_ID,
           };
         });
+        } catch (dbErr) {
+          releaseClientRequestId(trfActClaimKey);
+          throw dbErr;
+        }
 
         const syncOutcome = await syncTransfersToGas({
           gasUrl: persisted.gasUrl,

@@ -17,6 +17,7 @@ import type {
   TransferStatus,
 } from '../types/inventory';
 import {
+  formatTransferDisplayStatus,
   formatTransferSyncStatusLabel,
   getSafeDocumentHref,
   normalizeTransferStatus,
@@ -152,7 +153,7 @@ export function TransferDetailModal({
               </span>
               <span className={`inline-flex items-center gap-1 text-xs font-semibold ${statusUi.textClass}`}>
                 <StatusIcon className="h-3.5 w-3.5" />
-                {status}
+                {formatTransferDisplayStatus(status)}
               </span>
             </div>
             <h3
@@ -199,7 +200,7 @@ export function TransferDetailModal({
           {/* Route Strip */}
           <div className="grid gap-3 bg-[#F8FAFC] px-4 py-3 text-xs sm:grid-cols-[1fr_auto_1fr] sm:items-center">
             <div className="min-w-0">
-              <p className="text-[11px] font-medium text-[#5A6F87]">Source Project &amp; Location (Deducted on Dispatch)</p>
+              <p className="text-[11px] font-medium text-[#5A6F87]">Source Project &amp; Location (Deducted on Posting)</p>
               <p className="mt-0.5 break-words font-semibold text-[#0B2E59]">{sourceLabel}</p>
               <p className={`mt-0.5 text-[11px] ${transfer.sourceLocationName || transfer.sourceLocationId ? 'text-[#12417A]' : 'italic text-[#5A6F87]'}`}>
                 {transfer.sourceLocationName || transfer.sourceLocationId || UNSPECIFIED_LOCATION_LABEL}
@@ -207,7 +208,7 @@ export function TransferDetailModal({
             </div>
             <ArrowRight className="hidden h-4 w-4 shrink-0 text-[#5A6F87] sm:block" />
             <div className="min-w-0">
-              <p className="text-[11px] font-medium text-[#5A6F87]">Destination Project &amp; Location (Added on Receipt)</p>
+              <p className="text-[11px] font-medium text-[#5A6F87]">Destination Project &amp; Location (Added on Posting)</p>
               <p className="mt-0.5 break-words font-semibold text-[#0B2E59]">{destLabel}</p>
               <p className={`mt-0.5 text-[11px] ${transfer.destinationLocationName || transfer.destinationLocationId ? 'text-[#12417A]' : 'italic text-[#5A6F87]'}`}>
                 {transfer.destinationLocationName || transfer.destinationLocationId || UNSPECIFIED_LOCATION_LABEL}
@@ -258,10 +259,10 @@ export function TransferDetailModal({
               <dt className="text-[11px] text-[#5A6F87]">Stock Effect</dt>
               <dd className="mt-0.5 text-[#0F2942]">
                 {status === 'Received / Completed'
-                  ? `Deducted from ${transfer.sourceProjectId} on ${transfer.dispatchDate || transfer.transferDate} and added to ${transfer.destinationProjectId} on ${transfer.receivedDate || transfer.dispatchDate || transfer.transferDate}.`
+                  ? `Posted directly: deducted from ${transfer.sourceProjectId} and added to ${transfer.destinationProjectId} on ${formatTimestamp(transfer.postedAt || transfer.receivedDate || transfer.dispatchDate || transfer.transferDate)}.`
                   : status === 'Dispatched / In Transit'
                     ? `Deducted from ${transfer.sourceProjectId} on ${transfer.dispatchDate || transfer.transferDate}. Currently held in transit (excluded from available stock of both projects until receipt confirmation).`
-                    : 'Not yet dispatched. No deduction or addition has been applied to either project.'}
+                    : 'Not yet posted. No deduction or addition has been applied to either project.'}
               </dd>
             </div>
           </dl>
@@ -271,34 +272,43 @@ export function TransferDetailModal({
             <h4 className="mb-2 text-[11px] font-semibold uppercase tracking-wide text-[#12417A]">
               Workflow Milestones
             </h4>
-            <div className="grid grid-cols-2 divide-y divide-[#EFF3F8] border-y border-[#D8E2EE] text-xs sm:grid-cols-4 sm:divide-x sm:divide-y-0">
+            <div className="grid grid-cols-2 divide-y divide-[#EFF3F8] border-y border-[#D8E2EE] text-xs sm:grid-cols-3 sm:divide-x sm:divide-y-0">
               <div className="py-2.5 pr-3">
                 <p className="text-[11px] text-[#5A6F87]">Created</p>
                 <p className="mt-0.5 font-medium text-[#0B2E59]">{transfer.createdBy || '—'}</p>
+                {transfer.createdByEmail && (
+                  <p className="mt-0.5 truncate text-[10px] text-[#5A6F87]">{transfer.createdByEmail}</p>
+                )}
                 <p className="mt-0.5 font-mono text-[10px] tabular-nums text-[#5A6F87]">
                   {formatTimestamp(transfer.createdAt)}
                 </p>
               </div>
               <div className="py-2.5 pl-3 sm:px-3">
-                <p className="text-[11px] text-[#5A6F87]">Approved</p>
-                <p className="mt-0.5 font-medium text-[#0B2E59]">{transfer.approvedBy || '—'}</p>
+                <p className="text-[11px] text-[#5A6F87]">Posted</p>
+                <p className="mt-0.5 font-medium text-[#0B2E59]">
+                  {status === 'Received / Completed'
+                    ? transfer.postedBy || transfer.receivedBy || transfer.dispatchedBy || transfer.approvedBy || '—'
+                    : '—'}
+                </p>
+                {status === 'Received / Completed' && transfer.postedByEmail && (
+                  <p className="mt-0.5 truncate text-[10px] text-[#5A6F87]">{transfer.postedByEmail}</p>
+                )}
                 <p className="mt-0.5 font-mono text-[10px] tabular-nums text-[#5A6F87]">
-                  {formatTimestamp(transfer.approvalDate)}
+                  {status === 'Received / Completed'
+                    ? formatTimestamp(transfer.postedAt || transfer.receivedDate || transfer.dispatchDate)
+                    : '—'}
                 </p>
               </div>
-              <div className="py-2.5 pr-3 sm:px-3">
-                <p className="text-[11px] text-[#5A6F87]">Dispatched</p>
-                <p className="mt-0.5 font-medium text-[#0B2E59]">{transfer.dispatchedBy || '—'}</p>
-                <p className="mt-0.5 font-mono text-[10px] tabular-nums text-[#5A6F87]">
-                  {formatTimestamp(transfer.dispatchDate)}
+              <div className="col-span-2 py-2.5 sm:col-span-1 sm:pl-3">
+                <p className="text-[11px] text-[#5A6F87]">Status</p>
+                <p className={`mt-0.5 font-semibold ${statusUi.textClass}`}>
+                  {formatTransferDisplayStatus(status)}
                 </p>
-              </div>
-              <div className="py-2.5 pl-3">
-                <p className="text-[11px] text-[#5A6F87]">Received</p>
-                <p className="mt-0.5 font-medium text-[#0B2E59]">{transfer.receivedBy || '—'}</p>
-                <p className="mt-0.5 font-mono text-[10px] tabular-nums text-[#5A6F87]">
-                  {formatTimestamp(transfer.receivedDate)}
-                </p>
+                {transfer.transferNumber && (
+                  <p className="mt-0.5 font-mono text-[10px] text-[#5A6F87]">
+                    Ref: {transfer.transferNumber}
+                  </p>
+                )}
               </div>
             </div>
 
