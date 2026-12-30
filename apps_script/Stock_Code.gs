@@ -2376,7 +2376,18 @@ function buildFullDatabasePayload_(ss) {
     const cachedRaw = CacheService.getScriptCache().get(BOOTSTRAP_CACHE_KEY_);
     if (cachedRaw) {
       const parsed = JSON.parse(cachedRaw);
-      if (parsed && Array.isArray(parsed.items) && Array.isArray(parsed.users)) {
+      if (
+        parsed &&
+        parsed.settings &&
+        typeof parsed.settings === 'object' &&
+        Array.isArray(parsed.items) &&
+        Array.isArray(parsed.projects) &&
+        Array.isArray(parsed.categories) &&
+        Array.isArray(parsed.openingStock) &&
+        Array.isArray(parsed.inwardsStock) &&
+        Array.isArray(parsed.outwardsStock) &&
+        Array.isArray(parsed.users)
+      ) {
         return parsed;
       }
     }
@@ -2437,7 +2448,21 @@ function buildFullDatabasePayload_(ss) {
   const users = readUsers_(ss);
   const auditLogs = readAuditLogs_(ss);
   const backups = readBackups_(ss);
-  const settings = readSettings_(ss);
+  let settings;
+  try {
+    settings = readSettings_(ss);
+  } catch (e) {
+    settings = {
+      organizationName: 'Magic Bus India Foundation',
+      driveRootFolder: STOCK_CONFIG.ROOT_FOLDER_NAME,
+      databaseFolderId: getConfiguredDatabaseFolderId_(),
+      spreadsheetId: getConfiguredSpreadsheetId_(),
+      appsScriptWebAppUrl: '',
+      useAppsScriptBackend: true,
+      autoBackupEnabled: true,
+      allowAdminNegativeOverride: false,
+    };
+  }
   const instructions = readInstructions_(ss);
 
   const partialDb = {

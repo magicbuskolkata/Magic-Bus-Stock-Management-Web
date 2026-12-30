@@ -9,6 +9,7 @@ import {
   setOperatorIdentity,
   setUnauthorizedHandler,
 } from './utils/apiClient';
+import { StockErrorBoundary } from './components/StockErrorBoundary';
 import { StockLoginView } from './components/StockLoginView';
 import {
   STOCK_NAV_ITEMS,
@@ -172,6 +173,8 @@ function StandaloneStockApp() {
 
 createRoot(document.getElementById('root')!).render(
   <StrictMode>
-    <StandaloneStockApp />
+    <StockErrorBoundary scope="app">
+      <StandaloneStockApp />
+    </StockErrorBoundary>
   </StrictMode>,
 );

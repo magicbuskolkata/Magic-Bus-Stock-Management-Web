@@ -706,10 +706,10 @@ export function buildProjectItemStockLedger(
     if (filter.categoryName && entry.categoryName !== filter.categoryName) continue;
     if (filter.itemId && entry.itemId !== filter.itemId) continue;
     if (filter.variantId && entry.variantId !== filter.variantId) continue;
-    if (filter.brand && entry.brand.toLowerCase() !== filter.brand.toLowerCase()) continue;
-    if (filter.size && entry.size.toLowerCase() !== filter.size.toLowerCase()) continue;
-    if (filter.color && entry.color.toLowerCase() !== filter.color.toLowerCase()) continue;
-    if (filter.sleeveType && entry.sleeveType.toLowerCase() !== filter.sleeveType.toLowerCase()) {
+    if (filter.brand && String(entry.brand || '').toLowerCase() !== filter.brand.toLowerCase()) continue;
+    if (filter.size && String(entry.size || '').toLowerCase() !== filter.size.toLowerCase()) continue;
+    if (filter.color && String(entry.color || '').toLowerCase() !== filter.color.toLowerCase()) continue;
+    if (filter.sleeveType && String(entry.sleeveType || '').toLowerCase() !== filter.sleeveType.toLowerCase()) {
       continue;
     }
     if (searchLower) {
@@ -759,9 +759,9 @@ export function buildProjectItemStockLedger(
 
   return rows.sort(
     (a, b) =>
-      a.projectName.localeCompare(b.projectName) ||
-      a.itemName.localeCompare(b.itemName) ||
-      a.variantSku.localeCompare(b.variantSku),
+      String(a.projectName || '').localeCompare(String(b.projectName || '')) ||
+      String(a.itemName || '').localeCompare(String(b.itemName || '')) ||
+      String(a.variantSku || '').localeCompare(String(b.variantSku || '')),
   );
 }
 
@@ -880,7 +880,9 @@ export function buildItemStockSummary(
     agg.status = determineStockStatus(agg.closingStock, agg.minStockLevel, agg.reorderLevel);
   }
 
-  return Array.from(map.values()).sort((a, b) => a.itemName.localeCompare(b.itemName));
+  return Array.from(map.values()).sort((a, b) =>
+    String(a.itemName || '').localeCompare(String(b.itemName || '')),
+  );
 }
 
 export function buildCategoryStockSummary(
@@ -920,7 +922,7 @@ export function buildCategoryStockSummary(
   }
 
   return Array.from(catMap.values()).sort((a, b) =>
-    a.categoryName.localeCompare(b.categoryName),
+    String(a.categoryName || '').localeCompare(String(b.categoryName || '')),
   );
 }
 

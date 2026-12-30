@@ -7,6 +7,7 @@ import {
 } from './gasBridge';
 import { getGoogleAccessToken } from './googleWorkspaceSync';
 import { isOfficialMagicBusEmail } from './userPermissions';
+import { hasCoreStockCollections, normalizeStockDatabase } from './stockDbNormalize';
 import type { OperatorIdentity, UserAccount, UserRole } from '../types/inventory';
 
 let activeStorageMode: 'express' | 'gas' = isStaticGasDeployment() ? 'gas' : 'express';
@@ -309,8 +310,11 @@ export async function loginWithCredentials(payload: {
   if (res.session?.token) {
     setGasSessionToken(res.session.token, res.session.expiresAt ?? null);
   }
-  if (res.bootstrap) {
-    inMemoryPrefetchedBootstrap = res.bootstrap;
+  if (res.bootstrap && hasCoreStockCollections(res.bootstrap)) {
+    const normalized = normalizeStockDatabase(res.bootstrap);
+    inMemoryPrefetchedBootstrap = normalized;
+  } else {
+    inMemoryPrefetchedBootstrap = null;
   }
   setOperatorIdentity({
     userId: res.user.userId,

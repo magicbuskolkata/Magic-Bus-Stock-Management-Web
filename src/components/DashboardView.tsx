@@ -233,18 +233,18 @@ export function DashboardView({
       const hist = getTransferHistoricalState(t, dateTo || undefined);
       const norm = normalizeTransferStatus(t.status);
       if (hist === 'in-transit') {
-        const dDate = (t.dispatchDate || t.transferDate || '').slice(0, 10);
+        const dDate = String(t.dispatchDate || t.transferDate || '').slice(0, 10);
         if ((!dateFrom || !dDate || dDate >= dateFrom) && (!dateTo || !dDate || dDate <= dateTo)) {
           inTransitTransfersCount += 1;
           scopedTransfersCount += 1;
         }
       } else if (hist === 'received') {
-        const rDate = (t.receivedDate || t.dispatchDate || t.transferDate || '').slice(0, 10);
+        const rDate = String(t.receivedDate || t.dispatchDate || t.transferDate || '').slice(0, 10);
         if ((!dateFrom || !rDate || rDate >= dateFrom) && (!dateTo || !rDate || rDate <= dateTo)) {
           scopedTransfersCount += 1;
         }
       } else {
-        const tDate = (t.transferDate || '').slice(0, 10);
+        const tDate = String(t.transferDate || '').slice(0, 10);
         if ((!dateFrom || !tDate || tDate >= dateFrom) && (!dateTo || !tDate || tDate <= dateTo)) {
           scopedTransfersCount += 1;
           if (norm !== 'Rejected' && norm !== 'Cancelled') {
@@ -303,13 +303,15 @@ export function DashboardView({
       if (stockFilter === 'out') return row.status === 'Out of Stock';
       return true;
     });
-    const sorted = [...byStatus].sort((a, b) => a.itemName.localeCompare(b.itemName));
+    const sorted = [...byStatus].sort((a, b) =>
+      String(a.itemName || '').localeCompare(String(b.itemName || '')),
+    );
     if (!q) return sorted;
     return sorted.filter(
       (r) =>
-        r.itemName.toLowerCase().includes(q) ||
-        r.itemCode.toLowerCase().includes(q) ||
-        r.categoryName.toLowerCase().includes(q),
+        String(r.itemName || '').toLowerCase().includes(q) ||
+        String(r.itemCode || '').toLowerCase().includes(q) ||
+        String(r.categoryName || '').toLowerCase().includes(q),
     );
   }, [itemSummary, stockFilter, searchQuery]);
 
@@ -338,39 +340,41 @@ export function DashboardView({
     });
     const totalOpeningBaseline = projectLedger.reduce((s, r) => s + r.openingQty, 0);
 
-    for (const op of db.openingStock) {
+    for (const op of db.openingStock || []) {
+      const opDate = String(op.openingDate || '');
       if (projectFilter && op.projectId !== projectFilter) continue;
       if (locationFilter && !matchesLocationFilter(op, locationFilter, locationIndex)) continue;
-      if (dateFrom && op.openingDate < dateFrom) continue;
-      if (dateTo && op.openingDate > dateTo) continue;
-      const m = op.openingDate.slice(0, 7);
+      if (dateFrom && opDate < dateFrom) continue;
+      if (dateTo && opDate > dateTo) continue;
+      const m = opDate.slice(0, 7) || 'Unknown';
       const cur = months.get(m) || emptyBucket();
-      cur.opening += op.itemQuantity;
+      cur.opening += Number(op.itemQuantity) || 0;
       months.set(m, cur);
     }
 
-    for (const inw of db.inwardsStock) {
+    for (const inw of db.inwardsStock || []) {
       if (inw.postingStatus !== 'Confirmed') continue;
+      const gDate = String(inw.grnDate || '');
       if (projectFilter && inw.projectId !== projectFilter) continue;
       if (locationFilter && !matchesLocationFilter(inw, locationFilter, locationIndex)) continue;
-      if (dateFrom && inw.grnDate < dateFrom) continue;
-      if (dateTo && inw.grnDate > dateTo) continue;
-      const m = inw.grnDate.slice(0, 7);
+      if (dateFrom && gDate < dateFrom) continue;
+      if (dateTo && gDate > dateTo) continue;
+      const m = gDate.slice(0, 7) || 'Unknown';
       const cur = months.get(m) || emptyBucket();
       cur.inward += getEffectiveInwardAcceptedQty(inw);
       months.set(m, cur);
     }
 
-    for (const out of db.outwardsStock) {
+    for (const out of db.outwardsStock || []) {
       if (out.dispatchStatus !== 'Dispatched') continue;
       if (projectFilter && out.projectId !== projectFilter) continue;
       if (locationFilter && !matchesLocationFilter(out, locationFilter, locationIndex)) continue;
-      const d = out.dispatchDate || out.requisitionDate;
+      const d = String(out.dispatchDate || out.requisitionDate || '');
       if (dateFrom && d < dateFrom) continue;
       if (dateTo && d > dateTo) continue;
-      const m = d.slice(0, 7);
+      const m = d.slice(0, 7) || 'Unknown';
       const cur = months.get(m) || emptyBucket();
-      cur.outward += out.issuedQuantity;
+      cur.outward += Number(out.issuedQuantity) || 0;
       months.set(m, cur);
     }
 
@@ -379,7 +383,7 @@ export function DashboardView({
       if (hist === 'none') continue;
       const qty = Number(tr.transferQuantity) || 0;
       if (qty <= 0) continue;
-      const dDate = (tr.dispatchDate || tr.transferDate || '').slice(0, 10);
+      const dDate = String(tr.dispatchDate || tr.transferDate || '').slice(0, 10);
       const srcLocOk =
         !locationFilter ||
         matchesLocationFilter(
@@ -407,7 +411,7 @@ export function DashboardView({
         months.set(m, cur);
       }
       if (hist === 'received') {
-        const rDate = (tr.receivedDate || dDate).slice(0, 10);
+        const rDate = String(tr.receivedDate || dDate).slice(0, 10);
         if (
           rDate &&
           dstLocOk &&
@@ -462,15 +466,18 @@ export function DashboardView({
           c.closingStock > 0,
       )
       .slice(0, 8)
-      .map((c) => ({
-        label: c.categoryName.length > 14 ? `${c.categoryName.slice(0, 12)}..` : c.categoryName,
+      .map((c) => {
+        const cName = String(c.categoryName || 'Uncategorized');
+        return {
+          label: cName.length > 14 ? `${cName.slice(0, 12)}..` : cName,
         opening: c.openingQty,
         inward: c.inwardQty,
         transferIn: c.transferInQty || 0,
         closing: c.closingStock,
         outward: c.outwardQty,
-        transferOut: c.transferOutQty || 0,
-      }));
+          transferOut: c.transferOutQty || 0,
+        };
+      });
 
     return {
       mode: 'category' as const,
@@ -593,7 +600,7 @@ export function DashboardView({
         hist === 'none' &&
         norm !== 'Rejected' &&
         norm !== 'Cancelled' &&
-        (!dateTo || !tr.transferDate || tr.transferDate.slice(0, 10) <= dateTo)
+        (!dateTo || !tr.transferDate || String(tr.transferDate).slice(0, 10) <= dateTo)
       ) {
         items.push({
           id: `trf-${tr.transferNumber}`,
@@ -632,9 +639,9 @@ export function DashboardView({
     const filtered = q
       ? items.filter(
           (r) =>
-            r.code.toLowerCase().includes(q) ||
-            r.type.toLowerCase().includes(q) ||
-            r.detail.toLowerCase().includes(q),
+            String(r.code || '').toLowerCase().includes(q) ||
+            String(r.type || '').toLowerCase().includes(q) ||
+            String(r.detail || '').toLowerCase().includes(q),
         )
       : items;
     return filtered.slice(0, 6);

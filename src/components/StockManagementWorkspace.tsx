@@ -52,6 +52,8 @@ import {
   subscribeGoogleSyncAccount,
   type ConnectedGoogleAccount,
 } from '../utils/googleWorkspaceSync';
+import { StockErrorBoundary } from './StockErrorBoundary';
+import { normalizeStockDatabase } from '../utils/stockDbNormalize';
 import type { MasterTab } from './MastersView';
 import type { ReportKey } from '../utils/reportBuilders';
 
@@ -295,7 +297,7 @@ export function StockManagementWorkspace({
     setLoadError(null);
     try {
       if (!forceFresh) {
-        const prefetched = consumePrefetchedBootstrap<StockDatabase>();
+        const prefetched = normalizeStockDatabase(consumePrefetchedBootstrap<unknown>());
         if (prefetched) {
           setDb(prefetched);
           return;
@@ -327,8 +329,12 @@ export function StockManagementWorkspace({
         setRecoveryUrl(activeGas.url);
       }
 
-      const data = await apiRequest<StockDatabase>('/api/bootstrap');
-      setDb(data);
+      const rawData = await apiRequest<unknown>('/api/bootstrap');
+      const normalized = normalizeStockDatabase(rawData);
+      if (!normalized) {
+        throw new Error('Stock Register returned an unexpected response format. Please retry.');
+      }
+      setDb(normalized);
     } catch (err) {
       if (err instanceof ApiError && err.status === 401) {
         setDb(null);
@@ -419,24 +425,36 @@ export function StockManagementWorkspace({
           ? { 'X-Google-Access-Token': explicitGoogleToken }
           : undefined,
         body: JSON.stringify({
-          databaseFolderId: db?.settings.databaseFolderId,
-          spreadsheetId: db?.settings.spreadsheetId,
-          appsScriptWebAppUrl: db?.settings.appsScriptWebAppUrl,
+          databaseFolderId: db?.settings?.databaseFolderId,
+          spreadsheetId: db?.settings?.spreadsheetId,
+          appsScriptWebAppUrl: db?.settings?.appsScriptWebAppUrl,
         }),
       });
       setNeedsGoogleAuthPrompt(false);
       if (res && 'db' in res && res.db) {
-        setDb(res.db);
-        notify(
-          'success',
-          `Synced "${res.sheetName || 'Stock Register'}" (${res.db.items.length} items, ${res.db.projects.length} projects, ${res.db.openingStock.length} opening, ${res.db.inwardsStock.length} GRNs, ${res.db.outwardsStock.length} issues).`,
-        );
+        const syncedDb = normalizeStockDatabase(res.db);
+        if (syncedDb) {
+          setDb(syncedDb);
+          notify(
+            'success',
+            `Synced "${res.sheetName || 'Stock Register'}" (${syncedDb.items.length} items, ${syncedDb.projects.length} projects, ${syncedDb.openingStock.length} opening, ${syncedDb.inwardsStock.length} GRNs, ${syncedDb.outwardsStock.length} issues).`,
+          );
+        } else {
+          await loadBootstrap();
+          notify('success', 'Stock Management System synced with Google Apps Script.');
+        }
       } else {
         await loadBootstrap();
         notify('success', 'Stock Management System synced with Google Apps Script.');
       }
     },
-    [db?.settings.appsScriptWebAppUrl, db?.settings.databaseFolderId, db?.settings.spreadsheetId, loadBootstrap, notify],
+    [
+      db?.settings?.appsScriptWebAppUrl,
+      db?.settings?.databaseFolderId,
+      db?.settings?.spreadsheetId,
+      loadBootstrap,
+      notify,
+    ],
   );
 
   const handleSyncStockData = async () => {
@@ -1127,7 +1145,7 @@ export function StockManagementWorkspace({
                   </p>
                   <p className="mt-0.5 text-[#5A6F87]">
                     Connect your Google account once to read Sheet{' '}
-                    <span className="font-mono">{db.settings.spreadsheetId}</span>, or import an{' '}
+                    <span className="font-mono">{db.settings?.spreadsheetId || ''}</span>, or import an{' '}
                     <span className="font-mono">.xlsx</span> export in Settings.
                   </p>
                 </div>
@@ -1216,6 +1234,12 @@ export function StockManagementWorkspace({
           )}
 
           <main className="mx-auto w-full max-w-[1440px] flex-1 p-4 lg:p-6">
+            <StockErrorBoundary
+              key={activeSection}
+              scope="module"
+              onReset={() => onSelectSection('dashboard')}
+              onSignOut={handleLogoutClick}
+            >
             <Suspense
               fallback={
                 <div className="flex min-h-[260px] flex-col items-center justify-center rounded-xl border border-[#D8E2EE] bg-white p-8 text-center shadow-xs">
@@ -1398,6 +1422,7 @@ export function StockManagementWorkspace({
                 </div>
               ))}
             </Suspense>
+            </StockErrorBoundary>
           </main>
 
           {/* Deep Navy Footer Bar with Gold Top Rule */}
