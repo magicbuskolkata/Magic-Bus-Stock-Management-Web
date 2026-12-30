@@ -256,9 +256,6 @@ function RequisitionLetterSheet({ data }: { data: RequisitionFormData }) {
           <div className="mt-8 flex h-[18px] items-end print:mt-7">
             <span className="w-full border-b border-[#0B2E59]" />
           </div>
-          <p className="mt-1 truncate text-[10px] font-medium text-[#334155]">
-            {data.approvedBy || 'Authorized Approver'}
-          </p>
         </div>
       </div>
 
