@@ -12,11 +12,94 @@ import type { OperatorIdentity, UserAccount, UserRole } from '../types/inventory
 
 let activeStorageMode: 'express' | 'gas' = isStaticGasDeployment() ? 'gas' : 'express';
 let inMemoryOperator: OperatorIdentity | null = null;
-// Session token is kept strictly in JS memory — never persisted in localStorage/sessionStorage.
+// Session token stays in JS memory unless the user explicitly checks "Remember Me".
+const REMEMBERED_EMAIL_KEY = 'mb_stock_remembered_email';
+const REMEMBERED_GAS_SESSION_KEY = 'mb_stock_remembered_gas_session';
 let inMemoryGasToken: string | null = null;
 let inMemoryGasExpiresAt: number | null = null;
 let inMemoryPrefetchedBootstrap: unknown = null;
 let unauthorizedHandler: (() => void) | null = null;
+
+function getSafeLocalStorage(): Storage | null {
+  try {
+    if (typeof window !== 'undefined' && window.localStorage) {
+      return window.localStorage;
+    }
+  } catch {
+    // Ignore storage access errors (private browsing / restricted iframe)
+  }
+  return null;
+}
+
+export function getRememberedLoginEmail(): string {
+  const storage = getSafeLocalStorage();
+  if (!storage) return '';
+  try {
+    const raw = String(storage.getItem(REMEMBERED_EMAIL_KEY) || '').trim().toLowerCase();
+    return raw && isOfficialMagicBusEmail(raw) ? raw : '';
+  } catch {
+    return '';
+  }
+}
+
+export function setRememberedLoginEmail(email: string | null): void {
+  const storage = getSafeLocalStorage();
+  if (!storage) return;
+  try {
+    const clean = String(email || '').trim().toLowerCase();
+    if (clean && isOfficialMagicBusEmail(clean)) {
+      storage.setItem(REMEMBERED_EMAIL_KEY, clean);
+    } else {
+      storage.removeItem(REMEMBERED_EMAIL_KEY);
+    }
+  } catch {
+    // Ignore storage write errors
+  }
+}
+
+function readPersistedGasSession(): { token: string; expiresAt: number | null } | null {
+  const storage = getSafeLocalStorage();
+  if (!storage) return null;
+  try {
+    const raw = storage.getItem(REMEMBERED_GAS_SESSION_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as { token?: unknown; expiresAt?: unknown };
+    const token = typeof parsed?.token === 'string' ? parsed.token.trim() : '';
+    const expiresAt =
+      typeof parsed?.expiresAt === 'number' && Number.isFinite(parsed.expiresAt)
+        ? parsed.expiresAt
+        : null;
+    if (!token || (expiresAt !== null && Date.now() >= expiresAt)) {
+      storage.removeItem(REMEMBERED_GAS_SESSION_KEY);
+      return null;
+    }
+    return { token, expiresAt };
+  } catch {
+    storage.removeItem(REMEMBERED_GAS_SESSION_KEY);
+    return null;
+  }
+}
+
+function writePersistedGasSession(
+  token: string | null,
+  expiresAt: number | null,
+  remember: boolean,
+): void {
+  const storage = getSafeLocalStorage();
+  if (!storage) return;
+  try {
+    if (remember && token) {
+      storage.setItem(
+        REMEMBERED_GAS_SESSION_KEY,
+        JSON.stringify({ token, expiresAt }),
+      );
+    } else {
+      storage.removeItem(REMEMBERED_GAS_SESSION_KEY);
+    }
+  } catch {
+    // Ignore storage write errors
+  }
+}
 
 export class ApiError extends Error {
   status: number;
@@ -39,22 +122,35 @@ export function getStockStorageMode(): 'express' | 'gas' {
 }
 
 export function getGasSessionToken(): string | null {
+  if (!inMemoryGasToken) {
+    const restored = readPersistedGasSession();
+    if (restored) {
+      inMemoryGasToken = restored.token;
+      inMemoryGasExpiresAt = restored.expiresAt;
+    }
+  }
   if (!inMemoryGasToken) return null;
   if (inMemoryGasExpiresAt && Date.now() >= inMemoryGasExpiresAt) {
     inMemoryGasToken = null;
     inMemoryGasExpiresAt = null;
     inMemoryOperator = null;
+    writePersistedGasSession(null, null, false);
     return null;
   }
   return inMemoryGasToken;
 }
 
-export function setGasSessionToken(token: string | null, expiresAt?: number | null): void {
+export function setGasSessionToken(
+  token: string | null,
+  expiresAt?: number | null,
+  remember = false,
+): void {
   inMemoryGasToken = token ? String(token).trim() : null;
   inMemoryGasExpiresAt =
     inMemoryGasToken && typeof expiresAt === 'number' && Number.isFinite(expiresAt)
       ? expiresAt
       : null;
+  writePersistedGasSession(inMemoryGasToken, inMemoryGasExpiresAt, remember);
 }
 
 export function getOperatorIdentity(): OperatorIdentity | null {
@@ -78,6 +174,7 @@ export function clearClientSessionState(): void {
   inMemoryPrefetchedBootstrap = null;
   if (typeof window !== 'undefined') {
     const legacyKeys = [
+      REMEMBERED_GAS_SESSION_KEY,
       'mb_stock_session_token',
       'mb_stock_operator_role',
       'mb_stock_operator_name',
@@ -308,7 +405,11 @@ export async function loginWithCredentials(payload: {
     }),
   });
   if (res.session?.token) {
-    setGasSessionToken(res.session.token, res.session.expiresAt ?? null);
+    setGasSessionToken(
+      res.session.token,
+      res.session.expiresAt ?? null,
+      Boolean(payload.rememberMe),
+    );
   }
   if (res.bootstrap && hasCoreStockCollections(res.bootstrap)) {
     const normalized = normalizeStockDatabase(res.bootstrap);
@@ -323,8 +424,11 @@ export async function loginWithCredentials(payload: {
     role: res.user.role as UserRole,
     department: res.user.department,
     location: res.user.location,
+    locationName: res.user.locationName,
     permission: res.user.permission,
     customModules: res.user.customModules,
+    modulePermissions: res.user.modulePermissions,
+    locationPermissions: res.user.locationPermissions,
   });
   return res.user;
 }

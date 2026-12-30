@@ -22,6 +22,8 @@ import {
   loadCredentials,
   needsInitialAdminSetup,
   recordFailedLoginAttempt,
+  requireAnyGranularPermission,
+  requireGranularPermission,
   requireModulePermission,
   requireRole,
   revokeSessionByToken,
@@ -36,73 +38,102 @@ import {
 import {
   ALL_LOCATIONS_VALUE,
   AUTH_ERROR_MESSAGES,
+  GRANULAR_PERMISSION_KEYS,
+  GRANULAR_PERMISSION_SHEET_HEADERS,
+  aggregateActiveUserLocations,
+  canUserAccessReportType,
+  countActivePermissionAdmins,
+  createEmptyModulePermissions,
+  hasAnyGranularPermission,
+  hasGranularPermission,
+  isAllLocationsToken,
   isGlobalLocationAccess,
-  matchesAssignedLocation,
+  isLocationIdAuthorized,
+  mergeActiveUserPermissions,
+  normalizeModulePermissions,
   normalizePermissionLevel,
   normalizeUserRole,
+  resolveUserLocationScope,
 } from './src/utils/userPermissions.ts';
+import type { GranularPermissionKey, UserPermissionsMigrationLog } from './src/types/inventory';
 
 function resolveScopedLocationQuery(
   sessionUser: NonNullable<AuthedRequest['sessionUser']>,
   requestedLocation: string,
   locationsDirectory: LocationMaster[],
-): { ok: true; locationId?: string } | { ok: false; error: string } {
-  const cleanRequested = requestedLocation.trim();
-  if (isGlobalLocationAccess(sessionUser)) {
-    return { ok: true, locationId: cleanRequested || undefined };
-  }
-  const assigned = String(sessionUser.location || '').trim();
-  if (!assigned) {
+): { ok: true; locationId?: string; isAllLocations: boolean } | { ok: false; error: string } {
+  const scope = resolveUserLocationScope(sessionUser, locationsDirectory);
+  if (!scope.hasValidLocation) {
     return { ok: false, error: AUTH_ERROR_MESSAGES.LOCATION_REQUIRED };
   }
-  if (cleanRequested) {
-    if (!matchesAssignedLocation(assigned, cleanRequested, cleanRequested, locationsDirectory)) {
+  const cleanRequested = requestedLocation.trim();
+  if (scope.isAllLocations) {
+    return { ok: true, locationId: cleanRequested || undefined, isAllLocations: true };
+  }
+  if (cleanRequested && !isAllLocationsToken(cleanRequested)) {
+    if (!isLocationIdAuthorized(scope, cleanRequested)) {
       return { ok: false, error: AUTH_ERROR_MESSAGES.LOCATION_DENIED };
     }
-    return { ok: true, locationId: cleanRequested };
+    return { ok: true, locationId: cleanRequested, isAllLocations: false };
   }
-  return { ok: true, locationId: assigned };
+  // When user asks for blank or "All Locations", restrict strictly to their scoped DB subset.
+  return { ok: true, locationId: undefined, isAllLocations: false };
+}
+
+function assertSessionLocationWriteAllowed(
+  sessionUser: NonNullable<AuthedRequest['sessionUser']>,
+  locationId: string | undefined | null,
+  locationsDirectory: LocationMaster[],
+  requiredPermission?: GranularPermissionKey,
+): void {
+  const scope = resolveUserLocationScope(sessionUser, locationsDirectory);
+  if (!scope.hasValidLocation) {
+    throw createHttpError(AUTH_ERROR_MESSAGES.LOCATION_REQUIRED, 403);
+  }
+  if (!isLocationIdAuthorized(scope, locationId)) {
+    throw createHttpError(AUTH_ERROR_MESSAGES.LOCATION_DENIED, 403);
+  }
+  if (requiredPermission && !hasGranularPermission(sessionUser, requiredPermission, locationId)) {
+    throw createHttpError(
+      `Access denied. Missing "${requiredPermission}" permission for Location ID "${String(locationId || '').trim()}".`,
+      403,
+    );
+  }
 }
 
 function scopeDatabaseForSession(
   db: StockDatabase,
   sessionUser: NonNullable<AuthedRequest['sessionUser']>,
 ): StockDatabase {
-  if (isGlobalLocationAccess(sessionUser)) {
-    return db;
-  }
-  const assigned = String(sessionUser.location || '').trim();
-  if (!assigned) {
-    return {
-      ...db,
-      openingStock: [],
-      inwardsStock: [],
-      outwardsStock: [],
-      interProjectTransfers: [],
-      stockSummary: [],
-    };
-  }
-  const locDir = db.locations || [];
-  const matches = (locId?: string, locName?: string) =>
-    matchesAssignedLocation(assigned, locId, locName, locDir);
-  const getLocName = (r: { locationName?: string; stockLocationName?: string }) =>
-    r.locationName || r.stockLocationName || '';
+  const scope = resolveUserLocationScope(sessionUser, db.locations || []);
+  const canView = (key: GranularPermissionKey) => hasGranularPermission(sessionUser, key);
+  const filterByLoc = <T extends { locationId?: string }>(rows: T[], permKey: GranularPermissionKey): T[] => {
+    if (!scope.hasValidLocation || !canView(permKey)) return [];
+    if (scope.isAllLocations) return rows;
+    return rows.filter(
+      (r) => isLocationIdAuthorized(scope, r.locationId) && hasGranularPermission(sessionUser, permKey, r.locationId),
+    );
+  };
+  const scopedTransfers = (() => {
+    if (!scope.hasValidLocation || !canView('transfers.view')) return [];
+    const rows = db.interProjectTransfers || [];
+    if (scope.isAllLocations) return rows;
+    return rows.filter(
+      (r) =>
+        (isLocationIdAuthorized(scope, r.sourceLocationId) && hasGranularPermission(sessionUser, 'transfers.view', r.sourceLocationId)) ||
+        (isLocationIdAuthorized(scope, r.destinationLocationId) && hasGranularPermission(sessionUser, 'transfers.view', r.destinationLocationId)),
+    );
+  })();
   return {
     ...db,
-    openingStock: (db.openingStock || []).filter((r) =>
-      matches(r.locationId, getLocName(r as { locationName?: string; stockLocationName?: string })),
-    ),
-    inwardsStock: (db.inwardsStock || []).filter((r) =>
-      matches(r.locationId, getLocName(r as { locationName?: string; stockLocationName?: string })),
-    ),
-    outwardsStock: (db.outwardsStock || []).filter((r) =>
-      matches(r.locationId, getLocName(r as { locationName?: string; stockLocationName?: string })),
-    ),
-    interProjectTransfers: (db.interProjectTransfers || []).filter(
-      (r) =>
-        matches(r.sourceLocationId, r.sourceLocationName) ||
-        matches(r.destinationLocationId, r.destinationLocationName),
-    ),
+    openingStock: filterByLoc(db.openingStock || [], 'opening.view'),
+    inwardsStock: filterByLoc(db.inwardsStock || [], 'inwards.view'),
+    outwardsStock: filterByLoc(db.outwardsStock || [], 'outwards.view'),
+    interProjectTransfers: scopedTransfers,
+    documents: canView('documents.view') ? (db.documents || []) : [],
+    auditLogs: canView('audit.view') ? (db.auditLogs || []) : [],
+    backups: canView('backups.manage') ? (db.backups || []) : [],
+    users: canView('userPermissions.manage') ? (db.users || []) : [],
   };
 }
 import {
@@ -1238,10 +1269,17 @@ async function startServer() {
             role: roleNorm,
             department: String(sheetVerifiedUser.department || liveUser?.department || ''),
             location: String(sheetVerifiedUser.location || '').trim(),
+            locationName: String((sheetVerifiedUser as { locationName?: string }).locationName || liveUser?.locationName || '').trim(),
             permission: permNorm,
             customModules: Array.isArray(sheetVerifiedUser.customModules)
               ? sheetVerifiedUser.customModules
               : [],
+            modulePermissions: sheetVerifiedUser.modulePermissions
+              ? normalizeModulePermissions(sheetVerifiedUser.modulePermissions as Record<string, unknown>)
+              : liveUser?.modulePermissions,
+            locationPermissions: (sheetVerifiedUser as { locationPermissions?: UserAccount['locationPermissions'] }).locationPermissions
+              ? (sheetVerifiedUser as { locationPermissions?: UserAccount['locationPermissions'] }).locationPermissions
+              : liveUser?.locationPermissions,
             activeStatus: sheetVerifiedUser.activeStatus === 'Inactive' ? 'Inactive' : 'Active',
             lastLoginTime: now,
           };
@@ -1253,6 +1291,7 @@ async function startServer() {
           }
         }
 
+        const merged = mergeActiveUserPermissions(db.users || [], cleanEmail);
         if (!liveUser) {
           appendAuditLog(db, {
             userId: 'UNKNOWN',
@@ -1267,7 +1306,7 @@ async function startServer() {
           };
         }
 
-        if (liveUser.activeStatus === 'Inactive') {
+        if (merged.activeRows.length === 0 || liveUser.activeStatus === 'Inactive') {
           appendAuditLog(db, {
             userId: liveUser.userId,
             userName: liveUser.userName,
@@ -1283,15 +1322,21 @@ async function startServer() {
 
         const roleNorm = normalizeUserRole(liveUser.role);
         const permNorm = normalizePermissionLevel(liveUser.permission, liveUser.role);
-        const assignedLoc = String(liveUser.location || '').trim();
-        if (!assignedLoc && !(roleNorm === 'Admin' && permNorm === 'Full Access')) {
+        const assignedLoc = merged.combinedLocation;
+        const scope = resolveUserLocationScope(
+          { role: roleNorm, permission: permNorm, location: assignedLoc },
+          db.locations || [],
+        );
+        if (!scope.hasValidLocation) {
           appendAuditLog(db, {
             userId: liveUser.userId,
             userName: liveUser.userName,
             action: 'LOGIN_DENIED_NO_LOCATION',
             entityType: 'UserPermissions',
             entityId: liveUser.userId,
-            details: 'Blocked sign-in attempt: active user has no assigned Location',
+            details: assignedLoc
+              ? `Blocked sign-in attempt: assigned Location ID(s) invalid or inactive in Location Master (${assignedLoc})`
+              : 'Blocked sign-in attempt: active user has no assigned Location ID',
           });
           return {
             status: 'no_location' as const,
@@ -1301,7 +1346,7 @@ async function startServer() {
         liveUser.lastLoginTime = now;
         liveUser.role = roleNorm;
         liveUser.permission = permNorm;
-        liveUser.location = assignedLoc || ALL_LOCATIONS_VALUE;
+        liveUser.location = scope.isAllLocations ? ALL_LOCATIONS_VALUE : scope.locationIds.join(', ');
 
         appendAuditLog(db, {
           userId: liveUser.userId,
@@ -1314,7 +1359,12 @@ async function startServer() {
 
         return {
           status: 'ok' as const,
-          user: sanitizeUserForClient(liveUser, creds),
+          user: {
+            ...sanitizeUserForClient(liveUser, creds),
+            location: liveUser.location,
+            modulePermissions: merged.modulePermissions,
+            locationPermissions: merged.locationPermissions,
+          },
         };
       });
 
@@ -1391,8 +1441,11 @@ async function startServer() {
         role: req.sessionUser!.role,
         department: req.sessionUser!.department,
         location: req.sessionUser!.location,
+        locationName: req.sessionUser!.locationName || '',
         permission: req.sessionUser!.permission,
         customModules: req.sessionUser!.customModules,
+        modulePermissions: req.sessionUser!.modulePermissions,
+        locationPermissions: req.sessionUser!.locationPermissions,
         expiresAt: req.sessionUser!.expiresAt,
       },
     });
@@ -1537,9 +1590,14 @@ async function startServer() {
       }
       const sanitized = sanitizeDatabaseForClient(db, loadCredentials());
       const scoped = scopeDatabaseForSession(sanitized, req.sessionUser!);
+      const canSeeSummary = hasAnyGranularPermission(req.sessionUser!, [
+        'stockSummary.view',
+        'dashboard.view',
+        'stockRegister.view',
+      ]);
       res.json({
         ...scoped,
-        stockSummary: buildStockSummaryRows(scoped),
+        stockSummary: canSeeSummary ? buildStockSummaryRows(scoped) : [],
       });
     } catch (err) {
       res.status(500).json({ error: (err as Error).message });
@@ -1562,7 +1620,7 @@ async function startServer() {
     });
   });
 
-  app.get('/api/stock-summary', requireAuth, (req: AuthedRequest, res) => {
+  app.get('/api/stock-summary', requireAuth, requireAnyGranularPermission(['stockSummary.view', 'dashboard.view', 'stockRegister.view']), (req: AuthedRequest, res) => {
     try {
       const dateFrom = String(req.query.dateFrom || '').trim();
       const dateTo = String(req.query.dateTo || '').trim();
@@ -1580,7 +1638,8 @@ async function startServer() {
         res.status(403).json({ error: locScope.error });
         return;
       }
-      const stockSummary = buildStockSummaryRows(db, {
+      const scopedDb = scopeDatabaseForSession(db, req.sessionUser!);
+      const stockSummary = buildStockSummaryRows(scopedDb, {
         projectId: String(req.query.projectId || '') || undefined,
         locationId: locScope.locationId,
         categoryName: String(req.query.categoryName || '') || undefined,
@@ -1595,7 +1654,7 @@ async function startServer() {
     }
   });
 
-  app.get('/api/variant-stock', requireAuth, (req: AuthedRequest, res) => {
+  app.get('/api/variant-stock', requireAuth, requireAnyGranularPermission(['stockRegister.view', 'stockSummary.view']), (req: AuthedRequest, res) => {
     try {
       const projectId = String(req.query.projectId || '').trim();
       const itemId = String(req.query.itemId || '').trim();
@@ -1612,35 +1671,41 @@ async function startServer() {
         return;
       }
       const db = loadDatabase();
+      const locScope = resolveScopedLocationQuery(req.sessionUser!, locationId, db.locations || []);
+      if (!locScope.ok) {
+        res.status(403).json({ error: locScope.error });
+        return;
+      }
+      const scopedDb = scopeDatabaseForSession(db, req.sessionUser!);
       const balance = calculateProjectItemStock(
         projectId,
         itemId,
-        db.openingStock,
-        db.inwardsStock,
-        db.outwardsStock,
+        scopedDb.openingStock,
+        scopedDb.inwardsStock,
+        scopedDb.outwardsStock,
         dateFrom || undefined,
         dateTo || undefined,
         variantId,
-        db.interProjectTransfers || [],
+        scopedDb.interProjectTransfers || [],
       );
-      if (locationId) {
+      if (locScope.locationId) {
         const locBalance = calculateProjectLocationItemStock({
           projectId,
-          locationIdOrName: locationId,
+          locationIdOrName: locScope.locationId,
           itemId,
           variantId,
-          openingStock: db.openingStock,
-          inwardsStock: db.inwardsStock,
-          outwardsStock: db.outwardsStock,
-          interProjectTransfers: db.interProjectTransfers || [],
-          locations: db.locations || [],
+          openingStock: scopedDb.openingStock,
+          inwardsStock: scopedDb.inwardsStock,
+          outwardsStock: scopedDb.outwardsStock,
+          interProjectTransfers: scopedDb.interProjectTransfers || [],
+          locations: scopedDb.locations || [],
           dateFrom: dateFrom || undefined,
           dateTo: dateTo || undefined,
         });
         res.json({
           ok: true,
           projectId,
-          locationId: locBalance.location.locationId || locationId,
+          locationId: locBalance.location.locationId || locScope.locationId,
           locationName: locBalance.location.locationName,
           itemId,
           variantId,
@@ -1655,7 +1720,7 @@ async function startServer() {
     }
   });
 
-  app.get('/api/location-stock', requireAuth, (req: AuthedRequest, res) => {
+  app.get('/api/location-stock', requireAuth, requireAnyGranularPermission(['locationWiseReport.view', 'stockSummary.view', 'reports.view']), (req: AuthedRequest, res) => {
     try {
       const dateFrom = String(req.query.dateFrom || '').trim();
       const dateTo = String(req.query.dateTo || '').trim();
@@ -1680,30 +1745,31 @@ async function startServer() {
       }
       const locationId = locScope.locationId || '';
 
+      const scopedDb = scopeDatabaseForSession(db, req.sessionUser!);
       if (projectId && itemId && locationId && mode !== 'ledger') {
         const locBal = calculateProjectLocationItemStock({
           projectId,
           locationIdOrName: locationId,
           itemId,
           variantId: req.query.variantId !== undefined ? variantId : undefined,
-          openingStock: db.openingStock,
-          inwardsStock: db.inwardsStock,
-          outwardsStock: db.outwardsStock,
-          interProjectTransfers: db.interProjectTransfers || [],
-          locations: db.locations || [],
+          openingStock: scopedDb.openingStock,
+          inwardsStock: scopedDb.inwardsStock,
+          outwardsStock: scopedDb.outwardsStock,
+          interProjectTransfers: scopedDb.interProjectTransfers || [],
+          locations: scopedDb.locations || [],
           dateFrom: dateFrom || undefined,
           dateTo: dateTo || undefined,
         });
         const overall = calculateProjectItemStock(
           projectId,
           itemId,
-          db.openingStock,
-          db.inwardsStock,
-          db.outwardsStock,
+          scopedDb.openingStock,
+          scopedDb.inwardsStock,
+          scopedDb.outwardsStock,
           dateFrom || undefined,
           dateTo || undefined,
           req.query.variantId !== undefined ? variantId : undefined,
-          db.interProjectTransfers || [],
+          scopedDb.interProjectTransfers || [],
         );
         res.json({
           ok: true,
@@ -1723,7 +1789,7 @@ async function startServer() {
         rawStatus === 'Healthy' || rawStatus === 'Low Stock' || rawStatus === 'Out of Stock'
           ? rawStatus
           : undefined;
-      const rows = buildProjectLocationItemStockLedger(db, {
+      const rows = buildProjectLocationItemStockLedger(scopedDb, {
         financialYear: String(req.query.financialYear || '').trim() || undefined,
         dateFrom: dateFrom || undefined,
         dateTo: dateTo || undefined,
@@ -1750,7 +1816,7 @@ async function startServer() {
     }
   });
 
-  app.get('/api/stock-ledger', requireAuth, (req: AuthedRequest, res) => {
+  app.get('/api/stock-ledger', requireAuth, requireAnyGranularPermission(['stockRegister.view', 'transactionHistory.view', 'reports.view']), (req: AuthedRequest, res) => {
     try {
       const dateFrom = String(req.query.dateFrom || '').trim();
       const dateTo = String(req.query.dateTo || '').trim();
@@ -1768,7 +1834,8 @@ async function startServer() {
         res.status(403).json({ error: locScope.error });
         return;
       }
-      const ledger = buildProjectItemStockLedger(db, {
+      const scopedDb = scopeDatabaseForSession(db, req.sessionUser!);
+      const ledger = buildProjectItemStockLedger(scopedDb, {
         projectId: String(req.query.projectId || '') || undefined,
         locationId: locScope.locationId,
         categoryName: String(req.query.categoryName || '') || undefined,
@@ -1793,6 +1860,23 @@ async function startServer() {
       }
       const db = loadDatabase();
       const reportType = String(req.query.reportType || 'category-stock');
+      const wantsExport =
+        String(req.query.export || '') === '1' ||
+        String(req.query.format || '').trim().length > 0;
+      if (wantsExport && !hasGranularPermission(req.sessionUser!, 'reports.export')) {
+        res.status(403).json({
+          error: 'Access denied. Reports Export permission is required.',
+          code: 'FORBIDDEN',
+        });
+        return;
+      }
+      if (!canUserAccessReportType(req.sessionUser!, reportType)) {
+        res.status(403).json({
+          error: `Access denied. You do not have permission to view "${reportType}".`,
+          code: 'FORBIDDEN',
+        });
+        return;
+      }
       const locScope = resolveScopedLocationQuery(
         req.sessionUser!,
         String(req.query.locationId || ''),
@@ -1802,6 +1886,7 @@ async function startServer() {
         res.status(403).json({ error: locScope.error });
         return;
       }
+      const scopedDb = scopeDatabaseForSession(db, req.sessionUser!);
       const locationId = locScope.locationId;
       if (reportType === 'location-stock') {
         const rawStatus = String(req.query.stockStatus || '').trim();
@@ -1809,7 +1894,7 @@ async function startServer() {
           rawStatus === 'Healthy' || rawStatus === 'Low Stock' || rawStatus === 'Out of Stock'
             ? rawStatus
             : undefined;
-        const rows = buildProjectLocationItemStockLedger(db, {
+        const rows = buildProjectLocationItemStockLedger(scopedDb, {
           financialYear: String(req.query.financialYear || '').trim() || undefined,
           dateFrom: dateFrom || undefined,
           dateTo: dateTo || undefined,
@@ -1862,17 +1947,17 @@ async function startServer() {
         dateFrom: filter.dateFrom,
         dateTo: filter.dateTo,
       };
-      const transfers = enrichTransferRows(db);
-      const projectNameById = new Map(db.projects.map((p) => [p.projectId, p.projectName]));
+      const transfers = enrichTransferRows(scopedDb);
+      const projectNameById = new Map(scopedDb.projects.map((p) => [p.projectId, p.projectName]));
       let rows: unknown[] = [];
-      if (reportType === 'category-stock') rows = buildCategoryStockSummary(db, filter);
-      else if (reportType === 'item-stock') rows = buildItemStockSummary(db, filter);
-      else if (reportType === 'item-size-stock') rows = buildItemSizeStockSummary(db, filter);
-      else if (reportType === 'brand-stock') rows = buildBrandStockSummary(db, filter);
-      else if (reportType === 'color-stock') rows = buildColorStockSummary(db, filter);
-      else if (reportType === 'size-distribution') rows = buildSizeDistributionSummary(db, filter);
+      if (reportType === 'category-stock') rows = buildCategoryStockSummary(scopedDb, filter);
+      else if (reportType === 'item-stock') rows = buildItemStockSummary(scopedDb, filter);
+      else if (reportType === 'item-size-stock') rows = buildItemSizeStockSummary(scopedDb, filter);
+      else if (reportType === 'brand-stock') rows = buildBrandStockSummary(scopedDb, filter);
+      else if (reportType === 'color-stock') rows = buildColorStockSummary(scopedDb, filter);
+      else if (reportType === 'size-distribution') rows = buildSizeDistributionSummary(scopedDb, filter);
       else if (reportType === 'low-stock-variant') {
-        rows = buildProjectItemStockLedger(db, filter).filter((r) => r.status !== 'Healthy');
+        rows = buildProjectItemStockLedger(scopedDb, filter).filter((r) => r.status !== 'Healthy');
       } else if (reportType === 'project-transfers') {
         rows = buildProjectTransferReport(transfers, transferFilter, projectNameById);
       } else if (reportType === 'source-transfers') {
@@ -1886,7 +1971,7 @@ async function startServer() {
       } else if (reportType === 'item-variant-transfer-history') {
         rows = buildItemVariantTransferHistory(transfers, transferFilter);
       } else {
-        rows = buildProjectItemStockLedger(db, filter);
+        rows = buildProjectItemStockLedger(scopedDb, filter);
       }
       res.json({ report: { title: reportType, rows } });
     } catch (err) {
@@ -1897,7 +1982,7 @@ async function startServer() {
   app.post(
     '/api/stock-summary/refresh',
     requireAuth,
-    requireRole(['Administrator', 'Stock Manager', 'Approver']),
+    requireAnyGranularPermission(['stockSummary.view', 'opening.add', 'opening.edit', 'inwards.add', 'inwards.edit', 'outwards.add', 'outwards.edit', 'transfers.add', 'transfers.edit']),
     async (_req: AuthedRequest, res) => {
       try {
         const stockSummary = await runWithDbLock((db) => {
@@ -1913,7 +1998,7 @@ async function startServer() {
   );
 
   // Serve stored document PDFs safely (authenticated Stock staff only)
-  app.get('/api/documents/file/:encodedPath', requireAuth, (req: AuthedRequest, res) => {
+  app.get('/api/documents/file/:encodedPath', requireAuth, requireGranularPermission('documents.view'), (req: AuthedRequest, res) => {
     let decoded = '';
     try {
       decoded = decodeURIComponent(req.params.encodedPath);
@@ -1934,7 +2019,7 @@ async function startServer() {
   app.post(
     '/api/masters/items',
     requireAuth,
-    requireRole(['Administrator', 'Stock Manager']),
+    requireGranularPermission('items.add'),
     async (req: AuthedRequest, res) => {
       try {
         const body = req.body as Partial<ItemMaster>;
@@ -1986,7 +2071,7 @@ async function startServer() {
   app.post(
     '/api/migration/assign-variant',
     requireAuth,
-    requireRole(['Administrator']),
+    requireGranularPermission('variants.edit'),
     async (req: AuthedRequest, res) => {
       try {
         const body = (req.body || {}) as {
@@ -2074,7 +2159,7 @@ async function startServer() {
   app.put(
     '/api/masters/items/:itemId',
     requireAuth,
-    requireRole(['Administrator', 'Stock Manager']),
+    requireGranularPermission('items.edit'),
     async (req: AuthedRequest, res) => {
       try {
         const { itemId } = req.params;
@@ -2128,7 +2213,7 @@ async function startServer() {
   );
 
   // Master Data: Variant Master
-  app.get('/api/masters/variants', requireAuth, (req: AuthedRequest, res) => {
+  app.get('/api/masters/variants', requireAuth, requireGranularPermission('variants.view'), (req: AuthedRequest, res) => {
     try {
       const db = loadDatabase();
       const itemId = String(req.query.itemId || '').trim();
@@ -2147,7 +2232,7 @@ async function startServer() {
   app.post(
     '/api/masters/variants',
     requireAuth,
-    requireRole(['Administrator', 'Stock Manager']),
+    requireGranularPermission('variants.add'),
     async (req: AuthedRequest, res) => {
       try {
         const body = req.body as Partial<VariantMaster>;
@@ -2231,7 +2316,7 @@ async function startServer() {
   app.put(
     '/api/masters/variants/:variantId',
     requireAuth,
-    requireRole(['Administrator', 'Stock Manager']),
+    requireGranularPermission('variants.edit'),
     async (req: AuthedRequest, res) => {
       try {
         const { variantId } = req.params;
@@ -2306,7 +2391,7 @@ async function startServer() {
   app.post(
     '/api/masters/projects',
     requireAuth,
-    requireRole(['Administrator']),
+    requireGranularPermission('projects.add'),
     async (req: AuthedRequest, res) => {
       try {
         const body = req.body as Partial<ProjectMaster>;
@@ -2357,7 +2442,7 @@ async function startServer() {
   app.put(
     '/api/masters/projects/:projectId',
     requireAuth,
-    requireRole(['Administrator']),
+    requireGranularPermission('projects.edit'),
     async (req: AuthedRequest, res) => {
       try {
         const { projectId } = req.params;
@@ -2411,7 +2496,7 @@ async function startServer() {
   app.post(
     '/api/masters/projects/import',
     requireAuth,
-    requireRole(['Administrator']),
+    requireGranularPermission('projects.add'),
     async (req: AuthedRequest, res) => {
       try {
         const { rows } = req.body as { rows: Partial<ProjectMaster>[] };
@@ -2494,7 +2579,7 @@ async function startServer() {
   app.post(
     '/api/masters/categories',
     requireAuth,
-    requireRole(['Administrator', 'Stock Manager']),
+    requireGranularPermission('categories.add'),
     async (req: AuthedRequest, res) => {
       try {
         const body = req.body as Partial<CategoryMaster>;
@@ -2530,7 +2615,7 @@ async function startServer() {
   app.post(
     '/api/masters/units',
     requireAuth,
-    requireRole(['Administrator', 'Stock Manager']),
+    requireGranularPermission('units.add'),
     async (req: AuthedRequest, res) => {
       try {
         const body = req.body as Partial<UnitMaster>;
@@ -2562,7 +2647,7 @@ async function startServer() {
   app.post(
     '/api/masters/employees',
     requireAuth,
-    requireRole(['Administrator', 'Stock Manager', 'Approver']),
+    requireGranularPermission('employees.add'),
     async (req: AuthedRequest, res) => {
       try {
         const body = (req.body || {}) as Partial<EmployeeMaster>;
@@ -2629,7 +2714,7 @@ async function startServer() {
   app.put(
     '/api/masters/employees/:employeeId',
     requireAuth,
-    requireRole(['Administrator', 'Stock Manager']),
+    requireGranularPermission('employees.edit'),
     async (req: AuthedRequest, res) => {
       try {
         const employeeId = decodeURIComponent(req.params.employeeId || '').trim();
@@ -2728,7 +2813,7 @@ async function startServer() {
   app.delete(
     '/api/masters/employees/:employeeId',
     requireAuth,
-    requireRole(['Administrator', 'Stock Manager']),
+    requireGranularPermission('employees.delete'),
     async (req: AuthedRequest, res) => {
       try {
         const employeeId = decodeURIComponent(req.params.employeeId || '').trim();
@@ -2792,7 +2877,7 @@ async function startServer() {
   );
 
   // Location Master CRUD (Administrators manage; all authenticated roles can read)
-  app.get('/api/masters/locations', requireAuth, (req: AuthedRequest, res) => {
+  app.get('/api/masters/locations', requireAuth, requireGranularPermission('locations.view'), (req: AuthedRequest, res) => {
     try {
       const db = loadDatabase();
       const activeOnly = String(req.query.activeOnly || '').toLowerCase() === 'true';
@@ -2808,7 +2893,7 @@ async function startServer() {
   app.post(
     '/api/masters/locations',
     requireAuth,
-    requireRole(['Administrator']),
+    requireGranularPermission('locations.add'),
     async (req: AuthedRequest, res) => {
       try {
         const b = (req.body || {}) as Partial<LocationMaster>;
@@ -2890,7 +2975,7 @@ async function startServer() {
   app.put(
     '/api/masters/locations/:locationId',
     requireAuth,
-    requireRole(['Administrator']),
+    requireGranularPermission('locations.edit'),
     async (req: AuthedRequest, res) => {
       try {
         const locationId = decodeURIComponent(req.params.locationId || '').trim();
@@ -2996,7 +3081,7 @@ async function startServer() {
   app.post(
     '/api/opening-stock',
     requireAuth,
-    requireRole(['Administrator', 'Stock Manager']),
+    requireGranularPermission('opening.add'),
     async (req: AuthedRequest, res) => {
       try {
         const { openingDate, projectId, locationId, lines, remarks } = req.body as {
@@ -3030,6 +3115,7 @@ async function startServer() {
                 ? line.locationId
                 : locationId;
             const loc = resolveActiveLocation(db, rawLoc, 'Location');
+            assertSessionLocationWriteAllowed(req.sessionUser!, loc.locationId, db.locations || [], 'opening.add');
             const item = db.items.find((i) => i.itemId === line.itemId);
             if (!item) throw createHttpError(`Item ${line.itemId} not found.`, 400);
             const resolvedVariant = resolveLineVariant(db, item, line.variantId, line.variantSku);
@@ -3081,7 +3167,7 @@ async function startServer() {
   app.put(
     '/api/opening-stock/:openingEntryId',
     requireAuth,
-    requireRole(['Administrator']),
+    requireGranularPermission('opening.edit'),
     async (req: AuthedRequest, res) => {
       try {
         const { openingEntryId } = req.params;
@@ -3094,6 +3180,7 @@ async function startServer() {
         const updated = await runWithDbLock((db) => {
           const entry = db.openingStock.find((o) => o.openingEntryId === openingEntryId);
           if (!entry) throw createHttpError('Opening entry not found.', 404);
+          assertSessionLocationWriteAllowed(req.sessionUser!, entry.locationId, db.locations || [], 'outwards.edit');
           const prevQty = entry.itemQuantity;
           const prevLocResolved = resolveEntryLocation(entry, db.locations || []);
           const prevLoc = prevLocResolved.isUnspecified
@@ -3105,6 +3192,7 @@ async function startServer() {
           }
           // Location is mandatory on every edit (also enables assigning missing historical locations).
           const loc = resolveActiveLocation(db, locationId, 'Location');
+          assertSessionLocationWriteAllowed(req.sessionUser!, loc.locationId, db.locations || [], 'outwards.add');
           const locationChanged =
             (prevLocResolved.locationId || '').toLowerCase() !== loc.locationId.toLowerCase();
           if (locationChanged || nextQty < prevQty) {
@@ -3176,6 +3264,7 @@ async function startServer() {
           const idx = db.openingStock.findIndex((o) => o.openingEntryId === openingEntryId);
           if (idx === -1) throw createHttpError('Opening entry not found.', 404);
           const entry = db.openingStock[idx];
+          assertSessionLocationWriteAllowed(req.sessionUser!, entry.locationId, db.locations || [], 'outwards.edit');
           const resolvedLoc = resolveEntryLocation(entry, db.locations || []);
           const remainingOpening = db.openingStock.filter((_, i) => i !== idx);
           if (!resolvedLoc.isUnspecified) {
@@ -3217,7 +3306,7 @@ async function startServer() {
   );
 
   // Inward Stock / GRN (linked directly with "Inwards Stock" Google Sheet tab)
-  app.get('/api/inwards', requireAuth, async (req: AuthedRequest, res) => {
+  app.get('/api/inwards', requireAuth, requireGranularPermission('inwards.view'), async (req: AuthedRequest, res) => {
     let db = loadDatabase();
     const gasUrl = String(db.settings.appsScriptWebAppUrl || DEFAULT_STOCK_GAS_URL).trim();
     let syncedFromSheet = false;
@@ -3250,9 +3339,10 @@ async function startServer() {
       }
     }
 
+    const scopedDb = scopeDatabaseForSession(db, req.sessionUser!);
     const projectNameMap = new Map(db.projects.map((p) => [p.projectId, p.projectName]));
     const itemMap = new Map(db.items.map((i) => [i.itemId, i]));
-    const inwardsStock = db.inwardsStock.map((row) => {
+    const inwardsStock = scopedDb.inwardsStock.map((row) => {
       const it = itemMap.get(row.itemId);
       return {
         ...row,
@@ -3267,7 +3357,7 @@ async function startServer() {
   app.post(
     '/api/inwards',
     requireAuth,
-    requireRole(['Administrator', 'Stock Manager']),
+    requireGranularPermission('inwards.add'),
     async (req: AuthedRequest, res) => {
       try {
         const body = req.body as {
@@ -3306,6 +3396,7 @@ async function startServer() {
         const project = snapshot.projects.find((p) => p.projectId === body.projectId);
         if (!project) throw createHttpError('Selected project not found.', 400);
         const loc = resolveActiveLocation(snapshot, body.locationId, 'Receiving Location');
+        assertSessionLocationWriteAllowed(req.sessionUser!, loc.locationId, snapshot.locations || [], 'inwards.add');
 
         let grnNo =
           body.grnNo?.trim() ||
@@ -3480,7 +3571,7 @@ async function startServer() {
   app.put(
     '/api/inwards/:inwardEntryId',
     requireAuth,
-    requireRole(['Administrator', 'Stock Manager']),
+    requireGranularPermission('inwards.edit'),
     async (req: AuthedRequest, res) => {
       try {
         const { inwardEntryId } = req.params;
@@ -3499,11 +3590,13 @@ async function startServer() {
           res.status(404).json({ error: 'Inward entry not found.' });
           return;
         }
+        assertSessionLocationWriteAllowed(req.sessionUser!, existing.locationId, snapshot.locations || [], 'inwards.edit');
         if (existing.postingStatus === 'Confirmed' && req.sessionUser!.role !== 'Administrator') {
           res.status(403).json({ error: 'Only Administrators can edit a Confirmed GRN.' });
           return;
         }
         const loc = resolveActiveLocation(snapshot, locationId, 'Receiving Location');
+        assertSessionLocationWriteAllowed(req.sessionUser!, loc.locationId, snapshot.locations || [], 'inwards.edit');
 
         const updated = await runWithDbLock((db) => {
           const entry = db.inwardsStock.find((r) => r.inwardEntryId === inwardEntryId);
@@ -3635,7 +3728,7 @@ async function startServer() {
   app.put(
     '/api/inwards/:inwardEntryId/status',
     requireAuth,
-    requireRole(['Administrator', 'Stock Manager']),
+    requireGranularPermission('inwards.edit'),
     async (req: AuthedRequest, res) => {
       try {
         const { inwardEntryId } = req.params;
@@ -3654,6 +3747,7 @@ async function startServer() {
           res.status(400).json({ error: 'Inward entry not found.' });
           return;
         }
+        assertSessionLocationWriteAllowed(req.sessionUser!, existing.locationId, snapshot.locations || [], 'inwards.edit');
         if (existing.postingStatus === 'Confirmed' && req.sessionUser!.role !== 'Administrator') {
           res.status(400).json({ error: 'Only Administrators can modify or cancel a Confirmed GRN.' });
           return;
@@ -3666,8 +3760,10 @@ async function startServer() {
               ? locationId
               : existing.locationId;
           validatedLoc = resolveActiveLocation(snapshot, candidateLocId, 'Receiving Location');
+          assertSessionLocationWriteAllowed(req.sessionUser!, validatedLoc.locationId, snapshot.locations || [], 'inwards.edit');
         } else if (locationId !== undefined && String(locationId).trim() !== '') {
           validatedLoc = resolveActiveLocation(snapshot, locationId, 'Receiving Location');
+          assertSessionLocationWriteAllowed(req.sessionUser!, validatedLoc.locationId, snapshot.locations || [], 'inwards.edit');
         }
 
         if (postingStatus === 'Cancelled' && existing.postingStatus === 'Confirmed') {
@@ -3779,7 +3875,7 @@ async function startServer() {
   );
 
   // Outward Stock / Material Issue (live DB + bidirectional "Outwards Stock" Google Sheet sync)
-  app.get('/api/outwards', requireAuth, async (req: AuthedRequest, res) => {
+  app.get('/api/outwards', requireAuth, requireGranularPermission('outwards.view'), async (req: AuthedRequest, res) => {
     let db = loadDatabase();
     const gasUrl = String(db.settings.appsScriptWebAppUrl || DEFAULT_STOCK_GAS_URL).trim();
     let syncedFromSheet = false;
@@ -3825,7 +3921,7 @@ async function startServer() {
       }
     }
 
-    const outwardsStock = enrichOutwardRows(db);
+    const outwardsStock = enrichOutwardRows(scopeDatabaseForSession(db, req.sessionUser!));
     res.json({
       sheet: OUTWARDS_STOCK_SHEET_NAME,
       syncedFromSheet,
@@ -3837,7 +3933,7 @@ async function startServer() {
   app.post(
     '/api/outwards',
     requireAuth,
-    requireRole(['Administrator', 'Stock Manager', 'Approver']),
+    requireGranularPermission('outwards.add'),
     async (req: AuthedRequest, res) => {
       try {
         const body = (req.body || {}) as {
@@ -3911,6 +4007,7 @@ async function startServer() {
           const project = db.projects.find((p) => p.projectId === projId);
           if (!project) throw createHttpError('Selected project not found in Project Master.', 400);
           const loc = resolveActiveLocation(db, body.locationId, 'Receiving Location');
+          assertSessionLocationWriteAllowed(req.sessionUser!, loc.locationId, db.locations || []);
           const emp = db.employees.find((e) => e.employeeId === empId);
           if (!emp) throw createHttpError('Selected employee not found in Employee Master.', 400);
 
@@ -4058,6 +4155,12 @@ async function startServer() {
 
               const transferDate = isValidIsoDateOrEmpty(reqDate) && reqDate ? reqDate : todayIso;
               for (const alloc of allocCheck.normalized) {
+                assertSessionLocationWriteAllowed(
+                  req.sessionUser!,
+                  alloc.sourceLocationId,
+                  db.locations || [],
+                  'transfers.add',
+                );
                 const transferNumber = generateNextSequence('TRF', transferNumberPool, transferDate);
                 if (
                   transferNumberPool.some((n) => n.toLowerCase() === transferNumber.toLowerCase())
@@ -4314,7 +4417,7 @@ async function startServer() {
   app.post(
     '/api/outwards/sync-retry',
     requireAuth,
-    requireRole(['Administrator', 'Stock Manager', 'Approver']),
+    requireAnyGranularPermission(['outwards.add', 'outwards.edit']),
     async (req: AuthedRequest, res) => {
       try {
         const requestedIssue = String((req.body as { issueNumber?: string } | undefined)?.issueNumber || '').trim();
@@ -4327,10 +4430,18 @@ async function startServer() {
           email: req.sessionUser!.email,
         };
 
+        const userScope = resolveUserLocationScope(req.sessionUser!, snapshot.locations || []);
         const candidates = snapshot.outwardsStock.filter((row) => {
           if (requestedIssue) return row.issueNumber === requestedIssue;
-          return normalizeOutwardSyncStatus(row) !== 'synced';
+          return (
+            normalizeOutwardSyncStatus(row) !== 'synced' &&
+            isLocationIdAuthorized(userScope, row.locationId)
+          );
         });
+        if (requestedIssue && candidates.length > 0 && !isLocationIdAuthorized(userScope, candidates[0].locationId)) {
+          res.status(403).json({ error: AUTH_ERROR_MESSAGES.LOCATION_DENIED });
+          return;
+        }
 
         if (requestedIssue && candidates.length === 0) {
           res.status(404).json({ error: `Outward issue "${requestedIssue}" not found.` });
@@ -4410,7 +4521,7 @@ async function startServer() {
   app.put(
     '/api/outwards/:issueNumber/action',
     requireAuth,
-    requireRole(['Administrator', 'Approver', 'Stock Manager']),
+    requireGranularPermission('outwards.edit'),
     async (req: AuthedRequest, res) => {
       try {
         const issueNumber = decodeURIComponent(req.params.issueNumber);
@@ -4461,6 +4572,7 @@ async function startServer() {
         persisted = await runWithDbLock((db) => {
           const entry = db.outwardsStock.find((o) => o.issueNumber === issueNumber);
           if (!entry) throw createHttpError('Outward issue record not found.', 404);
+          assertSessionLocationWriteAllowed(req.sessionUser!, entry.locationId, db.locations || []);
 
           if (action === 'cancel' && entry.dispatchStatus === 'Dispatched' && operator.role !== 'Administrator') {
             throw createHttpError('Only Administrators can reverse/cancel a posted issue.', 403);
@@ -4613,7 +4725,7 @@ async function startServer() {
   app.post(
     '/api/outwards/:issueNumber/fulfil-transfers',
     requireAuth,
-    requireRole(['Administrator', 'Stock Manager', 'Approver']),
+    requireGranularPermission('transfers.add'),
     async (req: AuthedRequest, res) => {
       try {
         const issueNumber = decodeURIComponent(req.params.issueNumber || '').trim();
@@ -4649,6 +4761,7 @@ async function startServer() {
           if (!issue) {
             throw createHttpError(`Outward issue "${issueNumber}" not found.`, 404);
           }
+          assertSessionLocationWriteAllowed(req.sessionUser!, issue.locationId, db.locations || [], 'outwards.edit');
           if (issue.dispatchStatus !== 'Draft' || issue.approvalStatus === 'Rejected') {
             throw createHttpError(
               `Transfers can only be attached to open pending/approved outward requisitions (${issue.issueNumber} is ${issue.approvalStatus} / ${issue.dispatchStatus}).`,
@@ -4738,6 +4851,12 @@ async function startServer() {
           const createdEntries: InterProjectTransferEntry[] = [];
 
           for (const alloc of check.normalized) {
+            assertSessionLocationWriteAllowed(
+              req.sessionUser!,
+              alloc.sourceLocationId,
+              db.locations || [],
+              'transfers.add',
+            );
             const transferNumber = generateNextSequence('TRF', numberPool, transferDate);
             if (numberPool.some((n) => n.toLowerCase() === transferNumber.toLowerCase())) {
               throw createHttpError(`Duplicate Transfer Number ${transferNumber}.`, 409);
@@ -4858,7 +4977,7 @@ async function startServer() {
   app.put(
     '/api/outwards/:issueNumber',
     requireAuth,
-    requireRole(['Administrator', 'Approver', 'Stock Manager']),
+    requireGranularPermission('outwards.edit'),
     async (req: AuthedRequest, res) => {
       try {
         const issueNumber = decodeURIComponent(req.params.issueNumber);
@@ -4892,6 +5011,7 @@ async function startServer() {
         const persisted = await runWithDbLock((db) => {
           const entry = db.outwardsStock.find((o) => o.issueNumber === issueNumber);
           if (!entry) throw createHttpError('Outward issue record not found.', 404);
+          assertSessionLocationWriteAllowed(req.sessionUser!, entry.locationId, db.locations || []);
 
           const isFinalized = entry.dispatchStatus === 'Dispatched' || entry.dispatchStatus === 'Cancelled';
           const prevLocResolved = resolveEntryLocation(entry, db.locations || []);
@@ -4923,8 +5043,10 @@ async function startServer() {
               body.locationId !== undefined ? body.locationId : entry.locationId,
               'Receiving Location',
             );
+            assertSessionLocationWriteAllowed(req.sessionUser!, nextLoc.locationId, db.locations || [], 'outwards.edit');
           } else if (allowFinalizedMissingLocFix) {
             nextLoc = resolveActiveLocation(db, body.locationId, 'Receiving Location');
+            assertSessionLocationWriteAllowed(req.sessionUser!, nextLoc.locationId, db.locations || [], 'outwards.edit');
           }
           const effectiveLocId = nextLoc ? nextLoc.locationId : entry.locationId || '';
 
@@ -5053,7 +5175,7 @@ async function startServer() {
   app.post(
     '/api/numbers/next',
     requireAuth,
-    requireRole(['Administrator', 'Stock Manager', 'Approver']),
+    requireAnyGranularPermission(['inwards.add', 'inwards.edit', 'outwards.add', 'outwards.edit', 'transfers.add', 'transfers.edit']),
     (req: AuthedRequest, res) => {
       try {
         const body = (req.body || {}) as { prefix?: string; date?: string };
@@ -5078,7 +5200,7 @@ async function startServer() {
   app.post(
     '/api/documents',
     requireAuth,
-    requireRole(['Administrator', 'Stock Manager', 'Approver']),
+    requireGranularPermission('documents.add'),
     async (req: AuthedRequest, res) => {
       try {
         const body = (req.body || {}) as {
@@ -5183,7 +5305,7 @@ async function startServer() {
   );
 
   // Inter-Project Stock Transfers (linked to "Inter-Project Transfers" sheet)
-  app.get('/api/transfers', requireAuth, async (req: AuthedRequest, res) => {
+  app.get('/api/transfers', requireAuth, requireGranularPermission('transfers.view'), async (req: AuthedRequest, res) => {
     try {
       const db = loadDatabase();
       const gasUrl = String(db.settings.appsScriptWebAppUrl || DEFAULT_STOCK_GAS_URL).trim();
@@ -5216,7 +5338,7 @@ async function startServer() {
         sheet: INTER_PROJECT_TRANSFERS_SHEET_NAME,
         syncedFromSheet,
         syncWarning,
-        interProjectTransfers: enrichTransferRows(freshDb),
+        interProjectTransfers: enrichTransferRows(scopeDatabaseForSession(freshDb, req.sessionUser!)),
         spreadsheetId,
       });
     } catch (err) {
@@ -5227,7 +5349,7 @@ async function startServer() {
   app.post(
     '/api/transfers',
     requireAuth,
-    requireRole(['Administrator', 'Stock Manager', 'Approver']),
+    requireGranularPermission('transfers.add'),
     async (req: AuthedRequest, res) => {
       try {
         const body = (req.body || {}) as {
@@ -5320,6 +5442,7 @@ async function startServer() {
           }
           const srcLoc = resolveActiveLocation(db, body.sourceLocationId, 'Source Location');
           const dstLoc = resolveActiveLocation(db, body.destinationLocationId, 'Destination Location');
+          assertSessionLocationWriteAllowed(req.sessionUser!, srcLoc.locationId, db.locations || [], 'transfers.add');
           const locIndex = buildLocationIndex(db.locations || []);
 
           const multi = rawLines.length > 1;
@@ -5591,7 +5714,7 @@ async function startServer() {
   app.post(
     '/api/transfers/sync-retry',
     requireAuth,
-    requireRole(['Administrator', 'Stock Manager', 'Approver']),
+    requireAnyGranularPermission(['transfers.add', 'transfers.edit']),
     async (req: AuthedRequest, res) => {
       try {
         const body = (req.body || {}) as { transferNumber?: string };
@@ -5602,9 +5725,24 @@ async function startServer() {
         const spreadsheetId = db.settings.spreadsheetId || STOCK_SPREADSHEET_ID;
 
         const allTransfers = db.interProjectTransfers || [];
+        const userScope = resolveUserLocationScope(operator, db.locations || []);
         const targets = singleNo
           ? allTransfers.filter((t) => t.transferNumber === singleNo)
-          : allTransfers.filter((t) => normalizeTransferSyncStatus(t) !== 'synced');
+          : allTransfers.filter(
+              (t) =>
+                normalizeTransferSyncStatus(t) !== 'synced' &&
+                (isLocationIdAuthorized(userScope, t.sourceLocationId) ||
+                  isLocationIdAuthorized(userScope, t.destinationLocationId)),
+            );
+        if (
+          singleNo &&
+          targets.length > 0 &&
+          !isLocationIdAuthorized(userScope, targets[0].sourceLocationId) &&
+          !isLocationIdAuthorized(userScope, targets[0].destinationLocationId)
+        ) {
+          res.status(403).json({ error: AUTH_ERROR_MESSAGES.LOCATION_DENIED });
+          return;
+        }
 
         if (singleNo && targets.length === 0) {
           res.status(404).json({ error: `Transfer ${singleNo} not found.` });
@@ -5669,7 +5807,7 @@ async function startServer() {
   app.put(
     '/api/transfers/:transferNumber/action',
     requireAuth,
-    requireRole(['Administrator', 'Stock Manager', 'Approver']),
+    requireGranularPermission('transfers.edit'),
     async (req: AuthedRequest, res) => {
       try {
         const transferNumber = decodeURIComponent(req.params.transferNumber || '').trim();
@@ -5722,6 +5860,19 @@ async function startServer() {
           );
           if (!entry) {
             throw createHttpError(`Transfer ${transferNumber} not found.`, 404);
+          }
+          const userScope = resolveUserLocationScope(req.sessionUser!, db.locations || []);
+          if (!userScope.hasValidLocation) {
+            throw createHttpError(AUTH_ERROR_MESSAGES.LOCATION_REQUIRED, 403);
+          }
+          const srcAllowed = isLocationIdAuthorized(userScope, entry.sourceLocationId);
+          const dstAllowed = isLocationIdAuthorized(userScope, entry.destinationLocationId);
+          if (action === 'receive') {
+            if (!srcAllowed && !dstAllowed) {
+              throw createHttpError(AUTH_ERROR_MESSAGES.LOCATION_DENIED, 403);
+            }
+          } else if (!srcAllowed) {
+            throw createHttpError(AUTH_ERROR_MESSAGES.LOCATION_DENIED, 403);
           }
           const currentStatus = normalizeTransferStatus(entry.status);
           const effectiveAction: TransferWorkflowAction = action === 'submit' ? 'post' : action;
@@ -5867,7 +6018,7 @@ async function startServer() {
   app.put(
     '/api/transfers/:transferNumber',
     requireAuth,
-    requireRole(['Administrator', 'Stock Manager', 'Approver']),
+    requireGranularPermission('transfers.edit'),
     async (req: AuthedRequest, res) => {
       try {
         const transferNumber = decodeURIComponent(req.params.transferNumber || '').trim();
@@ -5970,6 +6121,20 @@ async function startServer() {
           const resolvedDstLoc = hasLocUpdate
             ? resolveActiveLocation(db, nextDstLocRaw, 'Destination Location')
             : undefined;
+          assertSessionLocationWriteAllowed(
+            req.sessionUser!,
+            entry.sourceLocationId,
+            db.locations || [],
+            'transfers.edit',
+          );
+          if (resolvedSrcLoc) {
+            assertSessionLocationWriteAllowed(
+              req.sessionUser!,
+              resolvedSrcLoc.locationId,
+              db.locations || [],
+              'transfers.edit',
+            );
+          }
 
           const stock = calculateProjectLocationItemStock({
             projectId: sourceProject.projectId,
@@ -6082,7 +6247,7 @@ async function startServer() {
   app.post(
     '/api/extract/po',
     requireAuth,
-    requireRole(['Administrator', 'Stock Manager']),
+    requireAnyGranularPermission(['inwards.add', 'documents.add']),
     async (req: AuthedRequest, res) => {
       try {
         const { files } = req.body as {
@@ -6161,7 +6326,7 @@ async function startServer() {
   app.post(
     '/api/extract/dispatch',
     requireAuth,
-    requireRole(['Administrator', 'Stock Manager', 'Approver']),
+    requireAnyGranularPermission(['outwards.add', 'documents.add']),
     async (req: AuthedRequest, res) => {
       try {
         const { files } = req.body as {
@@ -6237,25 +6402,306 @@ async function startServer() {
     },
   );
 
-  // User Access Management (Authorized Admin or Custom 'users' module)
+  // Additional Granular CRUD Endpoints (DELETE / PUT for full module coverage)
+  app.delete('/api/masters/items/:itemId', requireAuth, requireGranularPermission('items.delete'), async (req: AuthedRequest, res) => {
+    try {
+      const itemId = decodeURIComponent(req.params.itemId || '').trim();
+      const result = await runWithDbLock((db) => {
+        const idx = db.items.findIndex((i) => i.itemId === itemId);
+        if (idx === -1) throw createHttpError('Item not found.', 404);
+        db.items[idx] = { ...db.items[idx], activeStatus: 'Inactive' };
+        appendAuditLog(db, { userId: req.sessionUser!.userId, userName: req.sessionUser!.userName, action: 'DELETE_ITEM', entityType: 'ItemMaster', entityId: itemId, details: `Deactivated item ${db.items[idx].itemName}` });
+        return { itemId, deleted: true, activeStatus: 'Inactive' as const };
+      });
+      res.json({ ok: true, ...result });
+    } catch (err) { res.status(getHttpErrorStatus(err, 400)).json({ error: (err as Error).message }); }
+  });
+
+  app.delete('/api/masters/variants/:variantId', requireAuth, requireGranularPermission('variants.delete'), async (req: AuthedRequest, res) => {
+    try {
+      const variantId = decodeURIComponent(req.params.variantId || '').trim();
+      const result = await runWithDbLock((db) => {
+        const list = db.variants || [];
+        const idx = list.findIndex((v) => v.variantId === variantId);
+        if (idx === -1) throw createHttpError('Variant not found.', 404);
+        list[idx] = { ...list[idx], activeStatus: 'Inactive' };
+        appendAuditLog(db, { userId: req.sessionUser!.userId, userName: req.sessionUser!.userName, action: 'DELETE_VARIANT', entityType: 'VariantMaster', entityId: variantId, details: `Deactivated variant ${list[idx].variantSku}` });
+        return { variantId, deleted: true, activeStatus: 'Inactive' as const };
+      });
+      res.json({ ok: true, ...result });
+    } catch (err) { res.status(getHttpErrorStatus(err, 400)).json({ error: (err as Error).message }); }
+  });
+
+  app.put('/api/masters/categories/:categoryId', requireAuth, requireGranularPermission('categories.edit'), async (req: AuthedRequest, res) => {
+    try {
+      const categoryId = decodeURIComponent(req.params.categoryId || '').trim();
+      const body = (req.body || {}) as Partial<CategoryMaster>;
+      const updated = await runWithDbLock((db) => {
+        const idx = db.categories.findIndex((c) => c.categoryId === categoryId);
+        if (idx === -1) throw createHttpError('Category not found.', 404);
+        db.categories[idx] = {
+          ...db.categories[idx],
+          categoryName: body.categoryName !== undefined ? String(body.categoryName).trim() || db.categories[idx].categoryName : db.categories[idx].categoryName,
+          description: body.description !== undefined ? String(body.description).trim() : db.categories[idx].description,
+          activeStatus: body.activeStatus === 'Inactive' ? 'Inactive' : body.activeStatus === 'Active' ? 'Active' : db.categories[idx].activeStatus,
+        };
+        appendAuditLog(db, { userId: req.sessionUser!.userId, userName: req.sessionUser!.userName, action: 'UPDATE_CATEGORY', entityType: 'CategoryMaster', entityId: categoryId, details: `Updated category ${db.categories[idx].categoryName}` });
+        return db.categories[idx];
+      });
+      res.json(updated);
+    } catch (err) { res.status(getHttpErrorStatus(err, 400)).json({ error: (err as Error).message }); }
+  });
+
+  app.delete('/api/masters/categories/:categoryId', requireAuth, requireGranularPermission('categories.delete'), async (req: AuthedRequest, res) => {
+    try {
+      const categoryId = decodeURIComponent(req.params.categoryId || '').trim();
+      const result = await runWithDbLock((db) => {
+        const idx = db.categories.findIndex((c) => c.categoryId === categoryId);
+        if (idx === -1) throw createHttpError('Category not found.', 404);
+        db.categories[idx] = { ...db.categories[idx], activeStatus: 'Inactive' };
+        appendAuditLog(db, { userId: req.sessionUser!.userId, userName: req.sessionUser!.userName, action: 'DELETE_CATEGORY', entityType: 'CategoryMaster', entityId: categoryId, details: `Deactivated category ${db.categories[idx].categoryName}` });
+        return { categoryId, deleted: true, activeStatus: 'Inactive' as const };
+      });
+      res.json({ ok: true, ...result });
+    } catch (err) { res.status(getHttpErrorStatus(err, 400)).json({ error: (err as Error).message }); }
+  });
+
+  app.put('/api/masters/units/:unitCode', requireAuth, requireGranularPermission('units.edit'), async (req: AuthedRequest, res) => {
+    try {
+      const unitCode = decodeURIComponent(req.params.unitCode || '').trim();
+      const body = (req.body || {}) as Partial<UnitMaster>;
+      const updated = await runWithDbLock((db) => {
+        const idx = db.units.findIndex((u) => u.unitCode.toLowerCase() === unitCode.toLowerCase());
+        if (idx === -1) throw createHttpError('Unit not found.', 404);
+        db.units[idx] = {
+          ...db.units[idx],
+          unitName: body.unitName !== undefined ? String(body.unitName).trim() || db.units[idx].unitName : db.units[idx].unitName,
+          description: body.description !== undefined ? String(body.description).trim() : db.units[idx].description,
+          activeStatus: body.activeStatus === 'Inactive' ? 'Inactive' : body.activeStatus === 'Active' ? 'Active' : db.units[idx].activeStatus,
+        };
+        appendAuditLog(db, { userId: req.sessionUser!.userId, userName: req.sessionUser!.userName, action: 'UPDATE_UNIT', entityType: 'UnitMaster', entityId: unitCode, details: `Updated unit ${db.units[idx].unitName}` });
+        return db.units[idx];
+      });
+      res.json(updated);
+    } catch (err) { res.status(getHttpErrorStatus(err, 400)).json({ error: (err as Error).message }); }
+  });
+
+  app.delete('/api/masters/units/:unitCode', requireAuth, requireGranularPermission('units.delete'), async (req: AuthedRequest, res) => {
+    try {
+      const unitCode = decodeURIComponent(req.params.unitCode || '').trim();
+      const result = await runWithDbLock((db) => {
+        const idx = db.units.findIndex((u) => u.unitCode.toLowerCase() === unitCode.toLowerCase());
+        if (idx === -1) throw createHttpError('Unit not found.', 404);
+        db.units[idx] = { ...db.units[idx], activeStatus: 'Inactive' };
+        appendAuditLog(db, { userId: req.sessionUser!.userId, userName: req.sessionUser!.userName, action: 'DELETE_UNIT', entityType: 'UnitMaster', entityId: unitCode, details: `Deactivated unit ${unitCode}` });
+        return { unitCode, deleted: true, activeStatus: 'Inactive' as const };
+      });
+      res.json({ ok: true, ...result });
+    } catch (err) { res.status(getHttpErrorStatus(err, 400)).json({ error: (err as Error).message }); }
+  });
+
+  app.delete('/api/masters/projects/:projectId', requireAuth, requireGranularPermission('projects.delete'), async (req: AuthedRequest, res) => {
+    try {
+      const projectId = decodeURIComponent(req.params.projectId || '').trim();
+      const result = await runWithDbLock((db) => {
+        const idx = db.projects.findIndex((p) => p.projectId === projectId);
+        if (idx === -1) throw createHttpError('Project not found.', 404);
+        db.projects[idx] = { ...db.projects[idx], activeStatus: 'Inactive' };
+        appendAuditLog(db, { userId: req.sessionUser!.userId, userName: req.sessionUser!.userName, action: 'DELETE_PROJECT', entityType: 'ProjectMaster', entityId: projectId, details: `Deactivated project ${db.projects[idx].projectName}` });
+        return { projectId, deleted: true, activeStatus: 'Inactive' as const };
+      });
+      res.json({ ok: true, ...result });
+    } catch (err) { res.status(getHttpErrorStatus(err, 400)).json({ error: (err as Error).message }); }
+  });
+
+  app.delete('/api/masters/locations/:locationId', requireAuth, requireGranularPermission('locations.delete'), async (req: AuthedRequest, res) => {
+    try {
+      const locationId = decodeURIComponent(req.params.locationId || '').trim();
+      const result = await runWithDbLock((db) => {
+        const list = db.locations || [];
+        const idx = list.findIndex((l) => l.locationId === locationId);
+        if (idx === -1) throw createHttpError('Location not found.', 404);
+        list[idx] = { ...list[idx], activeStatus: 'Inactive', modifiedBy: req.sessionUser!.userName, modificationTime: new Date().toISOString() };
+        appendAuditLog(db, { userId: req.sessionUser!.userId, userName: req.sessionUser!.userName, action: 'DELETE_LOCATION', entityType: 'LocationMaster', entityId: locationId, details: `Deactivated location ${list[idx].locationName}` });
+        return { locationId, deleted: true, activeStatus: 'Inactive' as const };
+      });
+      res.json({ ok: true, ...result });
+    } catch (err) { res.status(getHttpErrorStatus(err, 400)).json({ error: (err as Error).message }); }
+  });
+
+  app.delete('/api/inwards/:inwardEntryId', requireAuth, requireGranularPermission('inwards.delete'), async (req: AuthedRequest, res) => {
+    try {
+      const inwardEntryId = decodeURIComponent(req.params.inwardEntryId || '').trim();
+      const result = await runWithDbLock((db) => {
+        const idx = db.inwardsStock.findIndex((r) => r.inwardEntryId === inwardEntryId);
+        if (idx === -1) throw createHttpError('Inward entry not found.', 404);
+        const entry = db.inwardsStock[idx];
+        assertSessionLocationWriteAllowed(req.sessionUser!, entry.locationId, db.locations || [], 'inwards.delete');
+        db.inwardsStock.splice(idx, 1);
+        db.stockSummary = buildStockSummaryRows(db);
+        appendAuditLog(db, { userId: req.sessionUser!.userId, userName: req.sessionUser!.userName, action: 'DELETE_INWARD', entityType: 'InwardsStock', entityId: inwardEntryId, details: `Deleted inward ${entry.grnNo} (${entry.locationId || ''})` });
+        return { inwardEntryId, deleted: true };
+      });
+      res.json({ ok: true, ...result });
+    } catch (err) { res.status(getHttpErrorStatus(err, 400)).json({ error: (err as Error).message }); }
+  });
+
+  app.delete('/api/outwards/:issueNumber', requireAuth, requireGranularPermission('outwards.delete'), async (req: AuthedRequest, res) => {
+    try {
+      const issueNumber = decodeURIComponent(req.params.issueNumber || '').trim();
+      const result = await runWithDbLock((db) => {
+        const idx = db.outwardsStock.findIndex((r) => r.issueNumber === issueNumber);
+        if (idx === -1) throw createHttpError('Outward issue not found.', 404);
+        const entry = db.outwardsStock[idx];
+        assertSessionLocationWriteAllowed(req.sessionUser!, entry.locationId, db.locations || [], 'outwards.delete');
+        db.outwardsStock.splice(idx, 1);
+        db.stockSummary = buildStockSummaryRows(db);
+        appendAuditLog(db, { userId: req.sessionUser!.userId, userName: req.sessionUser!.userName, action: 'DELETE_OUTWARD', entityType: 'OutwardsStock', entityId: issueNumber, details: `Deleted outward ${issueNumber} (${entry.locationId || ''})` });
+        return { issueNumber, deleted: true };
+      });
+      res.json({ ok: true, ...result });
+    } catch (err) { res.status(getHttpErrorStatus(err, 400)).json({ error: (err as Error).message }); }
+  });
+
+  app.delete('/api/transfers/:transferNumber', requireAuth, requireGranularPermission('transfers.delete'), async (req: AuthedRequest, res) => {
+    try {
+      const transferNumber = decodeURIComponent(req.params.transferNumber || '').trim();
+      const result = await runWithDbLock((db) => {
+        const list = db.interProjectTransfers || [];
+        const idx = list.findIndex((t) => t.transferNumber === transferNumber);
+        if (idx === -1) throw createHttpError('Transfer not found.', 404);
+        const entry = list[idx];
+        assertSessionLocationWriteAllowed(req.sessionUser!, entry.sourceLocationId, db.locations || [], 'transfers.delete');
+        list.splice(idx, 1);
+        db.stockSummary = buildStockSummaryRows(db);
+        appendAuditLog(db, { userId: req.sessionUser!.userId, userName: req.sessionUser!.userName, action: 'DELETE_TRANSFER', entityType: 'InterProjectTransfers', entityId: transferNumber, details: `Deleted transfer ${transferNumber} (${entry.sourceLocationId || ''})` });
+        return { transferNumber, deleted: true };
+      });
+      res.json({ ok: true, ...result });
+    } catch (err) { res.status(getHttpErrorStatus(err, 400)).json({ error: (err as Error).message }); }
+  });
+
+  app.get('/api/documents', requireAuth, requireGranularPermission('documents.view'), (req: AuthedRequest, res) => {
+    const db = loadDatabase();
+    res.json({ ok: true, documents: db.documents || [] });
+  });
+
+  app.put('/api/documents/:documentId', requireAuth, requireGranularPermission('documents.edit'), async (req: AuthedRequest, res) => {
+    try {
+      const documentId = decodeURIComponent(req.params.documentId || '').trim();
+      const body = (req.body || {}) as Partial<DocumentRecord>;
+      const updated = await runWithDbLock((db) => {
+        const idx = (db.documents || []).findIndex((d) => d.documentId === documentId);
+        if (idx === -1) throw createHttpError('Document not found.', 404);
+        db.documents[idx] = {
+          ...db.documents[idx],
+          documentNumber: body.documentNumber !== undefined ? String(body.documentNumber).trim() : db.documents[idx].documentNumber,
+          reviewStatus: body.reviewStatus === 'Pending Review' || body.reviewStatus === 'Verified' || body.reviewStatus === 'Posted' ? body.reviewStatus : db.documents[idx].reviewStatus,
+          remarks: body.remarks !== undefined ? String(body.remarks).trim() : db.documents[idx].remarks,
+        };
+        appendAuditLog(db, { userId: req.sessionUser!.userId, userName: req.sessionUser!.userName, action: 'UPDATE_DOCUMENT', entityType: 'DocumentRegister', entityId: documentId, details: `Updated document ${db.documents[idx].originalFileName}` });
+        return db.documents[idx];
+      });
+      res.json(updated);
+    } catch (err) { res.status(getHttpErrorStatus(err, 400)).json({ error: (err as Error).message }); }
+  });
+
+  app.delete('/api/documents/:documentId', requireAuth, requireGranularPermission('documents.delete'), async (req: AuthedRequest, res) => {
+    try {
+      const documentId = decodeURIComponent(req.params.documentId || '').trim();
+      const result = await runWithDbLock((db) => {
+        const idx = (db.documents || []).findIndex((d) => d.documentId === documentId);
+        if (idx === -1) throw createHttpError('Document not found.', 404);
+        const [removed] = db.documents.splice(idx, 1);
+        appendAuditLog(db, { userId: req.sessionUser!.userId, userName: req.sessionUser!.userName, action: 'DELETE_DOCUMENT', entityType: 'DocumentRegister', entityId: documentId, details: `Deleted document ${removed.originalFileName}` });
+        return { documentId, deleted: true };
+      });
+      res.json({ ok: true, ...result });
+    } catch (err) { res.status(getHttpErrorStatus(err, 400)).json({ error: (err as Error).message }); }
+  });
+
+  // User Access Management (Explicit userPermissions.manage permission required)
   app.get(
     '/api/users',
     requireAuth,
-    requireModulePermission('users', 'write'),
+    requireGranularPermission('userPermissions.manage'),
     (_req: AuthedRequest, res) => {
       const db = loadDatabase();
       const creds = loadCredentials();
       res.json({
         ok: true,
         users: db.users.map((u) => sanitizeUserForClient(u, creds)),
+        headers: GRANULAR_PERMISSION_SHEET_HEADERS,
       });
+    },
+  );
+
+  app.post(
+    '/api/users/migrate-permissions',
+    requireAuth,
+    requireGranularPermission('userPermissions.manage'),
+    async (req: AuthedRequest, res) => {
+      try {
+        const log = await runWithDbLock((db): UserPermissionsMigrationLog => {
+          const existingFields = new Set<string>();
+          let defaultedFalseCells = 0;
+          const addedColumns: string[] = [];
+          for (const u of db.users || []) {
+            if (!u.modulePermissions) {
+              u.modulePermissions = createEmptyModulePermissions();
+              defaultedFalseCells += GRANULAR_PERMISSION_KEYS.length;
+              for (const k of GRANULAR_PERMISSION_KEYS) {
+                if (!existingFields.has(k)) {
+                  existingFields.add(k);
+                  addedColumns.push(k);
+                }
+              }
+            } else {
+              for (const k of GRANULAR_PERMISSION_KEYS) {
+                if (!Object.prototype.hasOwnProperty.call(u.modulePermissions, k)) {
+                  u.modulePermissions[k] = false;
+                  defaultedFalseCells++;
+                  if (!existingFields.has(k)) {
+                    existingFields.add(k);
+                    addedColumns.push(k);
+                  }
+                }
+              }
+            }
+          }
+          const result: UserPermissionsMigrationLog = {
+            migratedAt: new Date().toISOString(),
+            addedColumns,
+            preservedRows: (db.users || []).length,
+            defaultedFalseCells,
+            alreadyUpToDate: defaultedFalseCells === 0,
+            notes: [
+              defaultedFalseCells === 0
+                ? 'All user permission records already contain the latest granular CRUD permission columns.'
+                : `Initialized ${defaultedFalseCells} missing permission flag(s) to FALSE across ${(db.users || []).length} user row(s) without overwriting existing data.`,
+            ],
+          };
+          appendAuditLog(db, {
+            userId: req.sessionUser!.userId,
+            userName: req.sessionUser!.userName,
+            action: 'USER_PERMISSIONS_MIGRATION',
+            entityType: 'UserPermissions',
+            entityId: 'SHEET_MIGRATION',
+            details: result.notes[0],
+          });
+          return result;
+        });
+        res.json({ ok: true, migrationLog: log });
+      } catch (err) {
+        res.status(400).json({ error: (err as Error).message });
+      }
     },
   );
 
   app.post(
     '/api/users',
     requireAuth,
-    requireModulePermission('users', 'write'),
+    requireGranularPermission('userPermissions.manage'),
     async (req: AuthedRequest, res) => {
       try {
         const body = req.body as Partial<UserAccount> & { password?: string };
@@ -6278,10 +6724,13 @@ async function startServer() {
         const canonicalRole = normalizeUserRole(body.role);
         const permission = normalizePermissionLevel(body.permission, canonicalRole);
         const status = body.activeStatus === 'Inactive' ? 'Inactive' : 'Active';
-        const location = String(body.location || '').trim() ||
-          (canonicalRole === 'Admin' && permission === 'Full Access' ? ALL_LOCATIONS_VALUE : '');
+        const location = String(body.location || '').trim();
         if (status === 'Active' && !location) {
           res.status(400).json({ error: AUTH_ERROR_MESSAGES.LOCATION_REQUIRED });
+          return;
+        }
+        if (isAllLocationsToken(location) && !(canonicalRole === 'Admin' && permission === 'Full Access')) {
+          res.status(400).json({ error: 'Only Admin users with Full Access can be assigned "All Locations".' });
           return;
         }
 
@@ -6295,10 +6744,54 @@ async function startServer() {
         }
 
         const saved = await runWithDbLock((db) => {
+          let normalizedLocation = location;
+          let resolvedLocationName = String(body.locationName || '').trim();
+          if (status === 'Active') {
+            const locScope = resolveUserLocationScope(
+              { role: canonicalRole, permission, location },
+              db.locations || [],
+            );
+            if (!locScope.hasValidLocation || locScope.invalidTokens.length > 0) {
+              throw new Error(
+                locScope.invalidTokens.length > 0
+                  ? `Invalid or inactive Location ID(s): ${locScope.invalidTokens.join(', ')}. Use active Location IDs from Location Master.`
+                  : AUTH_ERROR_MESSAGES.LOCATION_REQUIRED,
+              );
+            }
+            normalizedLocation = locScope.isAllLocations
+              ? ALL_LOCATIONS_VALUE
+              : locScope.locationIds.join(', ');
+            if (locScope.isAllLocations) {
+              resolvedLocationName = ALL_LOCATIONS_VALUE;
+            } else {
+              const nameMap = new Map(
+                (db.locations || []).map((l) => [String(l.locationId || '').toLowerCase(), l.locationName || l.locationId]),
+              );
+              resolvedLocationName = locScope.locationIds
+                .map((lid) => nameMap.get(lid.toLowerCase()) || lid)
+                .join(', ');
+            }
+          }
+          // Duplicate check: disallow exact same (email + location) active/inactive row collision
           const dup = db.users.find(
-            (u) => u.email.trim().toLowerCase() === cleanEmail,
+            (u) =>
+              u.email.trim().toLowerCase() === cleanEmail &&
+              String(u.location || '').trim().toLowerCase() === normalizedLocation.toLowerCase(),
           );
-          if (dup) throw new Error(`A user with email "${cleanEmail}" already exists.`);
+          if (dup) {
+            throw new Error(`A permission row for "${cleanEmail}" at Location "${normalizedLocation}" already exists.`);
+          }
+          const explicitPerms = normalizeModulePermissions(
+            body.modulePermissions as Record<string, unknown> | undefined,
+          );
+          const locPerms: UserAccount['locationPermissions'] = {};
+          if (normalizedLocation && isAllLocationsToken(normalizedLocation)) {
+            locPerms['*'] = { ...explicitPerms };
+          } else {
+            for (const lid of normalizedLocation.split(',').map((s) => s.trim()).filter(Boolean)) {
+              locPerms[lid.toLowerCase()] = { ...explicitPerms };
+            }
+          }
           const now = new Date().toISOString();
           const actorEmail = req.sessionUser!.email || req.sessionUser!.userName;
           const user: UserAccount = {
@@ -6307,9 +6800,12 @@ async function startServer() {
             email: cleanEmail,
             role: canonicalRole,
             department: body.department || '',
-            location,
+            location: normalizedLocation,
+            locationName: resolvedLocationName,
             permission,
             customModules: permission === 'Custom' && Array.isArray(body.customModules) ? body.customModules : [],
+            modulePermissions: explicitPerms,
+            locationPermissions: locPerms,
             activeStatus: status,
             addedDate: now,
             addedBy: actorEmail,
@@ -6327,7 +6823,7 @@ async function startServer() {
             action: 'CREATE_USER',
             entityType: 'UserPermissions',
             entityId: user.userId,
-            details: `Created user ${user.userName} (${user.role} / ${user.permission} / ${user.location})`,
+            details: `Created user ${user.userName} (${user.role} / ${user.location})`,
           });
           return sanitizeUserForClient(user, nextCreds);
         });
@@ -6341,7 +6837,7 @@ async function startServer() {
   app.put(
     '/api/users/:userId',
     requireAuth,
-    requireModulePermission('users', 'write'),
+    requireGranularPermission('userPermissions.manage'),
     async (req: AuthedRequest, res) => {
       try {
         const { userId } = req.params;
@@ -6369,13 +6865,24 @@ async function startServer() {
               ? normalizePermissionLevel(body.permission, nextRole)
               : normalizePermissionLevel(current.permission, nextRole);
 
-          // Prevent deactivating or demoting the last active Admin
-          if (normalizeUserRole(current.role) === 'Admin' && (nextRole !== 'Admin' || nextStatus === 'Inactive')) {
-            const otherActiveAdmins = db.users.filter(
-              (u) => u.userId !== userId && normalizeUserRole(u.role) === 'Admin' && u.activeStatus !== 'Inactive',
-            );
-            if (otherActiveAdmins.length === 0) {
-              throw new Error('At least one active Admin must remain in the system.');
+          const nextModulePermissions =
+            body.modulePermissions !== undefined
+              ? normalizeModulePermissions(body.modulePermissions as Record<string, unknown>)
+              : normalizeModulePermissions(current.modulePermissions as Record<string, unknown> | undefined);
+
+          // Last-admin safeguard: cannot deactivate or remove userPermissions.manage from last active admin
+          const currentWasPermAdmin = Boolean(
+            current.activeStatus !== 'Inactive' &&
+              current.modulePermissions?.['userPermissions.manage'] === true,
+          );
+          const nextIsPermAdmin =
+            nextStatus !== 'Inactive' && nextModulePermissions['userPermissions.manage'] === true;
+          if (currentWasPermAdmin && !nextIsPermAdmin) {
+            const remaining = countActivePermissionAdmins(db.users, [userId]);
+            if (remaining === 0) {
+              throw new Error(
+                'Safeguard: At least one active user with "User Permissions Manage" must remain.',
+              );
             }
           }
 
@@ -6384,19 +6891,63 @@ async function startServer() {
           if (!isAllowedStockEmail(nextEmail)) {
             throw new Error(AUTH_ERROR_MESSAGES.INVALID_DOMAIN);
           }
-          const dupEmail = db.users.find(
-            (u) => u.userId !== userId && u.email.trim().toLowerCase() === nextEmail,
-          );
-          if (dupEmail) {
-            throw new Error(`A user with email "${nextEmail}" already exists.`);
-          }
 
-          const nextLocation =
+          const rawNextLocation =
             body.location !== undefined
               ? String(body.location).trim()
-              : current.location || (nextRole === 'Admin' && nextPermission === 'Full Access' ? ALL_LOCATIONS_VALUE : '');
-          if (nextStatus === 'Active' && !nextLocation) {
+              : String(current.location || '').trim();
+          if (nextStatus === 'Active' && !rawNextLocation) {
             throw new Error(AUTH_ERROR_MESSAGES.LOCATION_REQUIRED);
+          }
+          if (isAllLocationsToken(rawNextLocation) && !(nextRole === 'Admin' && nextPermission === 'Full Access')) {
+            throw new Error('Only Admin users with Full Access can be assigned "All Locations".');
+          }
+          let nextLocation = rawNextLocation;
+          let nextLocationName = String(body.locationName ?? current.locationName ?? '').trim();
+          if (nextStatus === 'Active') {
+            const locScope = resolveUserLocationScope(
+              { role: nextRole, permission: nextPermission, location: rawNextLocation },
+              db.locations || [],
+            );
+            if (!locScope.hasValidLocation || locScope.invalidTokens.length > 0) {
+              throw new Error(
+                locScope.invalidTokens.length > 0
+                  ? `Invalid or inactive Location ID(s): ${locScope.invalidTokens.join(', ')}. Use active Location IDs from Location Master.`
+                  : AUTH_ERROR_MESSAGES.LOCATION_REQUIRED,
+              );
+            }
+            nextLocation = locScope.isAllLocations
+              ? ALL_LOCATIONS_VALUE
+              : locScope.locationIds.join(', ');
+            if (locScope.isAllLocations) {
+              nextLocationName = ALL_LOCATIONS_VALUE;
+            } else {
+              const nameMap = new Map(
+                (db.locations || []).map((l) => [String(l.locationId || '').toLowerCase(), l.locationName || l.locationId]),
+              );
+              nextLocationName = locScope.locationIds
+                .map((lid) => nameMap.get(lid.toLowerCase()) || lid)
+                .join(', ');
+            }
+          }
+
+          const dupEmailLoc = db.users.find(
+            (u) =>
+              u.userId !== userId &&
+              u.email.trim().toLowerCase() === nextEmail &&
+              String(u.location || '').trim().toLowerCase() === nextLocation.toLowerCase(),
+          );
+          if (dupEmailLoc) {
+            throw new Error(`A permission row for "${nextEmail}" at Location "${nextLocation}" already exists.`);
+          }
+
+          const locPerms: UserAccount['locationPermissions'] = {};
+          if (nextLocation && isAllLocationsToken(nextLocation)) {
+            locPerms['*'] = { ...nextModulePermissions };
+          } else {
+            for (const lid of nextLocation.split(',').map((s) => s.trim()).filter(Boolean)) {
+              locPerms[lid.toLowerCase()] = { ...nextModulePermissions };
+            }
           }
 
           const now = new Date().toISOString();
@@ -6413,8 +6964,11 @@ async function startServer() {
             role: nextRole,
             department: body.department !== undefined ? String(body.department).trim() : current.department,
             location: nextLocation,
+            locationName: nextLocationName,
             permission: nextPermission,
             customModules: nextCustomModules,
+            modulePermissions: nextModulePermissions,
+            locationPermissions: locPerms,
             activeStatus: nextStatus,
             lastLoginTime: current.lastLoginTime,
             addedDate: current.addedDate || '',
@@ -6424,15 +6978,8 @@ async function startServer() {
             remarks: body.remarks !== undefined ? String(body.remarks).trim() : current.remarks || '',
           };
 
-          if (
-            nextStatus === 'Inactive' ||
-            nextRole !== normalizeUserRole(current.role) ||
-            nextPermission !== normalizePermissionLevel(current.permission, current.role) ||
-            nextLocation !== (current.location || '') ||
-            nextEmail !== current.email
-          ) {
-            revokeUserSessions(userId);
-          }
+          // Always revoke target sessions immediately when permissions/status/location/email change
+          revokeUserSessions(userId);
 
           appendAuditLog(db, {
             userId: req.sessionUser!.userId,
@@ -6440,7 +6987,7 @@ async function startServer() {
             action: 'UPDATE_USER',
             entityType: 'UserPermissions',
             entityId: userId,
-            details: `Updated user ${db.users[idx].userName} (${db.users[idx].role} / ${db.users[idx].permission} / ${db.users[idx].location} / ${db.users[idx].activeStatus})`,
+            details: `Updated user ${db.users[idx].userName} (${db.users[idx].role} / ${db.users[idx].location} / ${db.users[idx].activeStatus})`,
           });
           return sanitizeUserForClient(db.users[idx], loadCredentials());
         });
@@ -6454,7 +7001,7 @@ async function startServer() {
   app.delete(
     '/api/users/:userId',
     requireAuth,
-    requireModulePermission('users', 'write'),
+    requireGranularPermission('userPermissions.manage'),
     async (req: AuthedRequest, res) => {
       try {
         const { userId } = req.params;
@@ -6462,12 +7009,15 @@ async function startServer() {
           const idx = db.users.findIndex((u) => u.userId === userId);
           if (idx === -1) throw new Error('User not found.');
           const current = db.users[idx];
-          if (normalizeUserRole(current.role) === 'Admin') {
-            const otherActiveAdmins = db.users.filter(
-              (u) => u.userId !== userId && normalizeUserRole(u.role) === 'Admin' && u.activeStatus !== 'Inactive',
-            );
-            if (otherActiveAdmins.length === 0) {
-              throw new Error('At least one active Admin must remain in the system.');
+          if (
+            current.activeStatus !== 'Inactive' &&
+            current.modulePermissions?.['userPermissions.manage'] === true
+          ) {
+            const remaining = countActivePermissionAdmins(db.users, [userId]);
+            if (remaining === 0) {
+              throw new Error(
+                'Safeguard: At least one active user with "User Permissions Manage" must remain.',
+              );
             }
           }
           revokeUserSessions(userId);
@@ -6500,7 +7050,7 @@ async function startServer() {
   app.post(
     '/api/users/:userId/password',
     requireAuth,
-    requireRole(['Administrator']),
+    requireGranularPermission('userPermissions.manage'),
     async (req: AuthedRequest, res) => {
       try {
         const { userId } = req.params;
@@ -6536,7 +7086,7 @@ async function startServer() {
   app.post(
     '/api/backups',
     requireAuth,
-    requireRole(['Administrator']),
+    requireGranularPermission('backups.manage'),
     async (req: AuthedRequest, res) => {
       try {
         const { notes } = (req.body || {}) as { notes?: string };
@@ -6562,7 +7112,7 @@ async function startServer() {
   app.post(
     '/api/backups/restore',
     requireAuth,
-    requireRole(['Administrator']),
+    requireGranularPermission('backups.manage'),
     async (req: AuthedRequest, res) => {
       try {
         const { filename } = req.body as { filename: string };
@@ -6596,7 +7146,7 @@ async function startServer() {
   app.post(
     '/api/stock-sync/pull',
     requireAuth,
-    requireRole(['Administrator', 'Stock Manager']),
+    requireGranularPermission('settings.manage'),
     async (req: AuthedRequest, res) => {
       try {
         const body = (req.body || {}) as {
@@ -6902,7 +7452,7 @@ async function startServer() {
   app.post(
     '/api/stock-sync/import-xlsx',
     requireAuth,
-    requireRole(['Administrator', 'Stock Manager']),
+    requireGranularPermission('settings.manage'),
     async (req: AuthedRequest, res) => {
       try {
         const body = (req.body || {}) as {
@@ -6959,7 +7509,7 @@ async function startServer() {
   app.put(
     '/api/settings',
     requireAuth,
-    requireRole(['Administrator']),
+    requireGranularPermission('settings.manage'),
     async (req: AuthedRequest, res) => {
       try {
         const updated = await runWithDbLock( (db) => {
@@ -7000,7 +7550,7 @@ async function startServer() {
   app.put(
     '/api/stock-gas-connection',
     requireAuth,
-    requireRole(['Administrator']),
+    requireGranularPermission('settings.manage'),
     async (req: AuthedRequest, res) => {
       try {
         const body = (req.body || {}) as {
@@ -7225,7 +7775,7 @@ async function startServer() {
   app.get(
     '/api/deploy-bundle',
     requireAuth,
-    requireRole(['Administrator']),
+    requireGranularPermission('settings.manage'),
     (_req: AuthedRequest, res) => {
       res.json({
         appsScriptCode: getAppsScriptCode(),
@@ -7241,7 +7791,7 @@ async function startServer() {
   app.get(
     '/api/download/Stock_Code.gs',
     requireAuth,
-    requireRole(['Administrator']),
+    requireGranularPermission('settings.manage'),
     (_req: AuthedRequest, res) => {
       const code = getAppsScriptCode();
       if (!code) {
@@ -7257,7 +7807,7 @@ async function startServer() {
   app.get(
     '/api/download/Code.gs',
     requireAuth,
-    requireRole(['Administrator']),
+    requireGranularPermission('settings.manage'),
     (_req: AuthedRequest, res) => {
       const code = getAppsScriptCode();
       if (!code) {
@@ -7273,7 +7823,7 @@ async function startServer() {
   app.get(
     '/api/download/APPS_SCRIPT_SETUP_GUIDE.md',
     requireAuth,
-    requireRole(['Administrator']),
+    requireGranularPermission('settings.manage'),
     (_req: AuthedRequest, res) => {
       const guide = getAppsScriptSetupGuide();
       if (!guide) {

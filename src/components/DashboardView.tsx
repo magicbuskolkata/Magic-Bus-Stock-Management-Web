@@ -28,8 +28,13 @@ import {
   XCircle,
 } from 'lucide-react';
 import stockWarehouseHero from '../assets/images/stock_warehouse_hero_1797857982829.jpg';
-import type { InterProjectTransferEntry, StockDatabase } from '../types/inventory';
+import type { InterProjectTransferEntry, OperatorIdentity, StockDatabase } from '../types/inventory';
 import { getTransferHistoricalState, normalizeTransferStatus } from '../utils/interProjectTransfer';
+import {
+  canUserAccessReportType,
+  hasAnyGranularPermission,
+  hasGranularPermission,
+} from '../utils/userPermissions';
 import {
   UNSPECIFIED_LOCATION_FILTER,
   UNSPECIFIED_LOCATION_LABEL,
@@ -53,6 +58,7 @@ type StockItemStatusFilter = 'all' | 'healthy' | 'low' | 'out';
 
 interface DashboardViewProps {
   db: StockDatabase;
+  currentUser?: OperatorIdentity;
   onNavigate: (tab: string) => void;
   activeTab?: DashboardSubTab;
   onTabChange?: (tab: DashboardSubTab) => void;
@@ -77,6 +83,7 @@ function formatQty(value: number | undefined): string {
 
 export function DashboardView({
   db,
+  currentUser,
   onNavigate,
   activeTab,
   onTabChange,
@@ -1024,6 +1031,7 @@ export function DashboardView({
     subtitle: string;
     circleClass: string;
     icon: typeof Box;
+    visible: boolean;
     onClick: () => void;
   }> = [
     {
@@ -1032,6 +1040,7 @@ export function DashboardView({
       subtitle: 'View Stock Details',
       circleClass: 'bg-[#1D4ED8]',
       icon: Box,
+      visible: !currentUser || hasGranularPermission(currentUser, 'stockRegister.view'),
       onClick: () => onNavigate('stock-register'),
     },
     {
@@ -1040,6 +1049,7 @@ export function DashboardView({
       subtitle: 'Record New Stock',
       circleClass: 'bg-[#16A34A]',
       icon: PackagePlus,
+      visible: !currentUser || hasAnyGranularPermission(currentUser, ['inwards.view', 'inwards.add']),
       onClick: () => onNavigate('inwards'),
     },
     {
@@ -1048,6 +1058,7 @@ export function DashboardView({
       subtitle: 'Record Material Issue',
       circleClass: 'bg-[#F5B800]',
       icon: ClipboardList,
+      visible: !currentUser || hasAnyGranularPermission(currentUser, ['outwards.view', 'outwards.add']),
       onClick: () => onNavigate('outwards'),
     },
     {
@@ -1056,6 +1067,19 @@ export function DashboardView({
       subtitle: 'View & Download Reports',
       circleClass: 'bg-[#7C3AED]',
       icon: BarChart3,
+      visible:
+        !currentUser ||
+        hasAnyGranularPermission(currentUser, [
+          'reports.view',
+          'stockSummary.view',
+          'stockRegister.view',
+          'history.view',
+          'lowStock.view',
+          'zeroStock.view',
+          'projectStock.view',
+          'itemStock.view',
+          'locationStock.view',
+        ]),
       onClick: () => onNavigate('reports'),
     },
     {
@@ -1064,6 +1088,7 @@ export function DashboardView({
       subtitle: 'Transfer Stock Between Projects',
       circleClass: 'bg-[#0F766E]',
       icon: ArrowLeftRight,
+      visible: !currentUser || hasAnyGranularPermission(currentUser, ['transfers.view', 'transfers.add']),
       onClick: () => (onOpenTransferTab ? onOpenTransferTab('') : onNavigate('outwards')),
     },
     {
@@ -1072,9 +1097,17 @@ export function DashboardView({
       subtitle: 'Manage Master Data',
       circleClass: 'bg-[#0B2E59]',
       icon: Settings,
+      visible:
+        !currentUser ||
+        hasAnyGranularPermission(currentUser, [
+          'settings.manage',
+          'backups.manage',
+          'userPermissions.manage',
+          'audit.view',
+        ]),
       onClick: () => onNavigate('settings'),
     },
-  ];
+  ].filter((c) => c.visible);
 
   const quickReportLinks: Array<{
     key: ReportKey;
@@ -1087,7 +1120,7 @@ export function DashboardView({
     { key: 'item-stock', label: 'Item Wise Stock Report', icon: Package, iconClass: 'text-[#0B2E59]' },
     { key: 'location-stock', label: 'Location Wise Stock Report', icon: MapPin, iconClass: 'text-[#0B2E59]' },
     { key: 'low-stock', label: 'Low Stock Report', icon: AlertTriangle, iconClass: 'text-[#DC2626]' },
-  ];
+  ].filter((r) => !currentUser || canUserAccessReportType(currentUser, r.key));
 
   return (
     <div className="space-y-5">

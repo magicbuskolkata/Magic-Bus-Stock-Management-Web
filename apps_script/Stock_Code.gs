@@ -103,9 +103,25 @@ const SHEET_HEADERS = {
     'Active Status', 'Last Login Time',
   ],
   'User Permissions': [
-    'User ID', 'Employee Name', 'Email ID', 'Location', 'Role',
-    'Permission', 'Status', 'Added Date', 'Added By', 'Modified Date',
-    'Modified By', 'Remarks',
+    'User ID', 'User Email', 'User Name', 'Role', 'Location ID', 'Location Name',
+    'Dashboard View',
+    'Item Master View', 'Item Master Add', 'Item Master Edit', 'Item Master Delete',
+    'Variant Master View', 'Variant Master Add', 'Variant Master Edit', 'Variant Master Delete',
+    'Category Master View', 'Category Master Add', 'Category Master Edit', 'Category Master Delete',
+    'Project Master View', 'Project Master Add', 'Project Master Edit', 'Project Master Delete',
+    'Location Master View', 'Location Master Add', 'Location Master Edit', 'Location Master Delete',
+    'Unit Master View', 'Unit Master Add', 'Unit Master Edit', 'Unit Master Delete',
+    'Employee Master View', 'Employee Master Add', 'Employee Master Edit', 'Employee Master Delete',
+    'Opening Stock View', 'Opening Stock Add', 'Opening Stock Edit', 'Opening Stock Delete',
+    'Inward Stock View', 'Inward Stock Add', 'Inward Stock Edit', 'Inward Stock Delete',
+    'Outward Stock View', 'Outward Stock Add', 'Outward Stock Edit', 'Outward Stock Delete',
+    'Inter-Project Transfer View', 'Inter-Project Transfer Add', 'Inter-Project Transfer Edit', 'Inter-Project Transfer Delete',
+    'Document Register View', 'Document Register Add', 'Document Register Edit', 'Document Register Delete',
+    'Stock Summary View', 'Stock Register View', 'Reports View', 'Reports Export',
+    'Transaction History View', 'Low Stock Report View', 'Zero Stock Report View',
+    'Project-wise Stock Report View', 'Item-wise Stock Report View', 'Location-wise Stock Report View',
+    'User Permissions Manage', 'Audit Trail View', 'Settings Manage', 'Backup & Restore',
+    'User Status', 'Permission', 'Remarks', 'Created By', 'Created Date', 'Modified By', 'Modified Date',
   ],
   'Audit Trail': [
     'Log ID', 'Timestamp', 'User ID', 'User Name',
@@ -524,6 +540,249 @@ function protectUserPermissionsSheet_(ss) {
   }
 }
 
+const GRANULAR_PERMISSION_FIELDS_ = [
+  { key: 'dashboard.view', header: 'Dashboard View' },
+  { key: 'items.view', header: 'Item Master View' },
+  { key: 'items.add', header: 'Item Master Add' },
+  { key: 'items.edit', header: 'Item Master Edit' },
+  { key: 'items.delete', header: 'Item Master Delete' },
+  { key: 'variants.view', header: 'Variant Master View' },
+  { key: 'variants.add', header: 'Variant Master Add' },
+  { key: 'variants.edit', header: 'Variant Master Edit' },
+  { key: 'variants.delete', header: 'Variant Master Delete' },
+  { key: 'categories.view', header: 'Category Master View' },
+  { key: 'categories.add', header: 'Category Master Add' },
+  { key: 'categories.edit', header: 'Category Master Edit' },
+  { key: 'categories.delete', header: 'Category Master Delete' },
+  { key: 'projects.view', header: 'Project Master View' },
+  { key: 'projects.add', header: 'Project Master Add' },
+  { key: 'projects.edit', header: 'Project Master Edit' },
+  { key: 'projects.delete', header: 'Project Master Delete' },
+  { key: 'locations.view', header: 'Location Master View' },
+  { key: 'locations.add', header: 'Location Master Add' },
+  { key: 'locations.edit', header: 'Location Master Edit' },
+  { key: 'locations.delete', header: 'Location Master Delete' },
+  { key: 'units.view', header: 'Unit Master View' },
+  { key: 'units.add', header: 'Unit Master Add' },
+  { key: 'units.edit', header: 'Unit Master Edit' },
+  { key: 'units.delete', header: 'Unit Master Delete' },
+  { key: 'employees.view', header: 'Employee Master View' },
+  { key: 'employees.add', header: 'Employee Master Add' },
+  { key: 'employees.edit', header: 'Employee Master Edit' },
+  { key: 'employees.delete', header: 'Employee Master Delete' },
+  { key: 'opening.view', header: 'Opening Stock View' },
+  { key: 'opening.add', header: 'Opening Stock Add' },
+  { key: 'opening.edit', header: 'Opening Stock Edit' },
+  { key: 'opening.delete', header: 'Opening Stock Delete' },
+  { key: 'inwards.view', header: 'Inward Stock View' },
+  { key: 'inwards.add', header: 'Inward Stock Add' },
+  { key: 'inwards.edit', header: 'Inward Stock Edit' },
+  { key: 'inwards.delete', header: 'Inward Stock Delete' },
+  { key: 'outwards.view', header: 'Outward Stock View' },
+  { key: 'outwards.add', header: 'Outward Stock Add' },
+  { key: 'outwards.edit', header: 'Outward Stock Edit' },
+  { key: 'outwards.delete', header: 'Outward Stock Delete' },
+  { key: 'transfers.view', header: 'Inter-Project Transfer View' },
+  { key: 'transfers.add', header: 'Inter-Project Transfer Add' },
+  { key: 'transfers.edit', header: 'Inter-Project Transfer Edit' },
+  { key: 'transfers.delete', header: 'Inter-Project Transfer Delete' },
+  { key: 'documents.view', header: 'Document Register View' },
+  { key: 'documents.add', header: 'Document Register Add' },
+  { key: 'documents.edit', header: 'Document Register Edit' },
+  { key: 'documents.delete', header: 'Document Register Delete' },
+  { key: 'stockSummary.view', header: 'Stock Summary View' },
+  { key: 'stockRegister.view', header: 'Stock Register View' },
+  { key: 'reports.view', header: 'Reports View' },
+  { key: 'reports.export', header: 'Reports Export' },
+  { key: 'transactionHistory.view', header: 'Transaction History View' },
+  { key: 'lowStockReport.view', header: 'Low Stock Report View' },
+  { key: 'zeroStockReport.view', header: 'Zero Stock Report View' },
+  { key: 'projectWiseReport.view', header: 'Project-wise Stock Report View' },
+  { key: 'itemWiseReport.view', header: 'Item-wise Stock Report View' },
+  { key: 'locationWiseReport.view', header: 'Location-wise Stock Report View' },
+  { key: 'userPermissions.manage', header: 'User Permissions Manage' },
+  { key: 'audit.view', header: 'Audit Trail View' },
+  { key: 'settings.manage', header: 'Settings Manage' },
+  { key: 'backups.manage', header: 'Backup & Restore' },
+];
+
+const USER_PERMISSION_HEADER_ALIASES_ = {
+  'user email': ['user email', 'email id', 'email'],
+  'user name': ['user name', 'employee name'],
+  'location id': ['location id', 'location'],
+  'user status': ['user status', 'status', 'active status'],
+  'created by': ['created by', 'added by'],
+  'created date': ['created date', 'added date'],
+};
+
+function parseSheetBoolean_(value) {
+  if (typeof value === 'boolean') return value;
+  const s = String(value === undefined || value === null ? '' : value).trim().toLowerCase();
+  return s === 'true' || s === 'yes' || s === '1';
+}
+
+function createEmptyModulePermissions_() {
+  const out = {};
+  GRANULAR_PERMISSION_FIELDS_.forEach(function (f) {
+    out[f.key] = false;
+  });
+  return out;
+}
+
+function createFullModulePermissions_() {
+  const out = {};
+  GRANULAR_PERMISSION_FIELDS_.forEach(function (f) {
+    out[f.key] = true;
+  });
+  return out;
+}
+
+function normalizeModulePermissions_(input) {
+  const out = createEmptyModulePermissions_();
+  if (!input || typeof input !== 'object') return out;
+  GRANULAR_PERMISSION_FIELDS_.forEach(function (f) {
+    if (Object.prototype.hasOwnProperty.call(input, f.key)) {
+      out[f.key] = parseSheetBoolean_(input[f.key]);
+    }
+  });
+  return out;
+}
+
+function modulePermissionsToSheetFields_(perms) {
+  const norm = normalizeModulePermissions_(perms);
+  const out = {};
+  GRANULAR_PERMISSION_FIELDS_.forEach(function (f) {
+    out[f.header] = norm[f.key] ? 'TRUE' : 'FALSE';
+  });
+  return out;
+}
+
+function resolveLocationNameById_(locationId, locationsDir) {
+  const clean = String(locationId || '').trim();
+  if (!clean) return '';
+  if (isAllLocationsToken_(clean)) return STOCK_CONFIG.ALL_LOCATIONS;
+  const dir = Array.isArray(locationsDir) ? locationsDir : [];
+  const names = [];
+  parseAssignedLocationTokens_(clean).forEach(function (tok) {
+    const match = dir.find(function (l) {
+      return String(l.locationId || '').trim().toLowerCase() === tok.toLowerCase();
+    });
+    names.push(match && match.locationName ? match.locationName : tok);
+  });
+  return names.join(', ');
+}
+
+function migrateUserPermissionsSheet_(ss, actor) {
+  let permSh = ss.getSheetByName(STOCK_CONFIG.SHEETS.USER_PERMISSIONS);
+  const expectedHeaders = SHEET_HEADERS['User Permissions'];
+  const now = new Date().toISOString();
+  const booleanHeaderSet = {};
+  GRANULAR_PERMISSION_FIELDS_.forEach(function (f) {
+    booleanHeaderSet[normalizeHeader_(f.header)] = true;
+  });
+
+  if (!permSh) {
+    permSh = ss.insertSheet(STOCK_CONFIG.SHEETS.USER_PERMISSIONS);
+  }
+  if (permSh.getLastRow() === 0) {
+    permSh.appendRow(expectedHeaders);
+    permSh.setFrozenRows(1);
+    permSh.getRange(1, 1, 1, expectedHeaders.length).setFontWeight('bold');
+    const createdLog = {
+      migratedAt: now,
+      sheetName: STOCK_CONFIG.SHEETS.USER_PERMISSIONS,
+      addedColumns: expectedHeaders.slice(),
+      initializedCells: 0,
+      existingRowsPreserved: 0,
+      idempotentNoOp: false,
+    };
+    return createdLog;
+  }
+
+  const lastCol = Math.max(permSh.getLastColumn(), 1);
+  const lastRow = permSh.getLastRow();
+  const existingHeadersRaw = permSh.getRange(1, 1, 1, lastCol).getValues()[0];
+  const existingNormSet = {};
+  existingHeadersRaw.forEach(function (h) {
+    const n = normalizeHeader_(h);
+    if (n) existingNormSet[n] = true;
+  });
+
+  const missingHeaders = expectedHeaders.filter(function (col) {
+    const norm = normalizeHeader_(col);
+    if (existingNormSet[norm]) return false;
+    const aliases = USER_PERMISSION_HEADER_ALIASES_[norm];
+    if (aliases && aliases.some(function (a) { return existingNormSet[a]; })) {
+      return false;
+    }
+    return true;
+  });
+
+  let initializedCells = 0;
+  if (missingHeaders.length > 0) {
+    const startCol = lastCol + 1;
+    permSh.getRange(1, startCol, 1, missingHeaders.length).setValues([missingHeaders]).setFontWeight('bold');
+    if (lastRow > 1) {
+      const dataRowCount = lastRow - 1;
+      const defaultRow = missingHeaders.map(function (h) {
+        return booleanHeaderSet[normalizeHeader_(h)] ? 'FALSE' : '';
+      });
+      const defaultMatrix = [];
+      for (let r = 0; r < dataRowCount; r++) {
+        defaultMatrix.push(defaultRow.slice());
+      }
+      permSh.getRange(2, startCol, dataRowCount, missingHeaders.length).setValues(defaultMatrix);
+      initializedCells = dataRowCount * missingHeaders.filter(function (h) {
+        return booleanHeaderSet[normalizeHeader_(h)];
+      }).length;
+    }
+    resetRequestSheetCache_();
+  }
+
+  // Ensure any blank cells inside existing boolean permission columns default strictly to FALSE
+  if (lastRow > 1) {
+    const finalColCount = Math.max(permSh.getLastColumn(), 1);
+    const finalHeaders = permSh.getRange(1, 1, 1, finalColCount).getValues()[0];
+    const dataRange = permSh.getRange(2, 1, lastRow - 1, finalColCount);
+    const dataValues = dataRange.getValues();
+    let filledExistingBlanks = 0;
+    for (let c = 0; c < finalHeaders.length; c++) {
+      if (!booleanHeaderSet[normalizeHeader_(finalHeaders[c])]) continue;
+      for (let r = 0; r < dataValues.length; r++) {
+        if (dataValues[r][c] === '' || dataValues[r][c] === null || dataValues[r][c] === undefined) {
+          dataValues[r][c] = 'FALSE';
+          filledExistingBlanks++;
+        }
+      }
+    }
+    if (filledExistingBlanks > 0) {
+      dataRange.setValues(dataValues);
+      initializedCells += filledExistingBlanks;
+    }
+  }
+
+  const log = {
+    migratedAt: now,
+    sheetName: STOCK_CONFIG.SHEETS.USER_PERMISSIONS,
+    addedColumns: missingHeaders,
+    initializedCells: initializedCells,
+    existingRowsPreserved: Math.max(lastRow - 1, 0),
+    idempotentNoOp: missingHeaders.length === 0 && initializedCells === 0,
+  };
+
+  if (!log.idempotentNoOp) {
+    appendAudit_(
+      ss,
+      actor || { userId: 'SYSTEM', userName: 'Schema Migration' },
+      'USER_PERMISSIONS_MIGRATION',
+      'UserPermissions',
+      STOCK_CONFIG.SHEETS.USER_PERMISSIONS,
+      'Added ' + missingHeaders.length + ' missing column(s) [' + missingHeaders.join(', ') + ']; initialized ' + initializedCells + ' boolean cell(s) to FALSE; preserved ' + log.existingRowsPreserved + ' existing row(s).'
+    );
+  }
+  return log;
+}
+
 function ensureUserPermissionsSheet_(ss) {
   let permSh = ss.getSheetByName(STOCK_CONFIG.SHEETS.USER_PERMISSIONS);
   if (!permSh) {
@@ -535,10 +794,11 @@ function ensureUserPermissionsSheet_(ss) {
     permSh.setFrozenRows(1);
     permSh.getRange(1, 1, 1, headers.length).setFontWeight('bold');
   } else {
-    ensureMissingSheetHeaders_(permSh, headers);
+    migrateUserPermissionsSheet_(ss);
   }
 
   // Non-destructively migrate valid @magicbusindia.org rows from legacy User Access if empty
+  // SECURITY: Do NOT auto-grant boolean module permissions during migration — all default to FALSE.
   if (permSh.getLastRow() <= 1) {
     const legacySh = ss.getSheetByName(STOCK_CONFIG.SHEETS.USERS);
     if (legacySh && legacySh.getLastRow() > 1) {
@@ -552,21 +812,29 @@ function ensureUserPermissionsSheet_(ss) {
         const rawRole = String(pickField_(o, ['Role']) || 'Viewer');
         const role = normalizeRole_(rawRole);
         const perm = role === 'Viewer' ? 'Read Only' : 'Full Access';
-        const loc = role === 'Admin' && perm === 'Full Access' ? STOCK_CONFIG.ALL_LOCATIONS : '';
-        appendRowByHeaders_(permSh, headers, {
-          'User ID': String(pickField_(o, ['User ID']) || ''),
-          'Employee Name': String(pickField_(o, ['User Name', 'Employee Name']) || ''),
-          'Email ID': emailLower,
-          'Location': loc,
-          'Role': role,
-          'Permission': perm,
-          'Status': String(pickField_(o, ['Active Status', 'Status']) || 'Active'),
-          'Added Date': now,
-          'Added By': 'Migration from User Access',
-          'Modified Date': now,
-          'Modified By': 'Migration from User Access',
-          'Remarks': String(pickField_(o, ['Department']) || ''),
-        });
+        const loc = '';
+        appendRowByHeaders_(
+          permSh,
+          headers,
+          Object.assign(
+            {
+              'User ID': String(pickField_(o, ['User ID']) || ''),
+              'User Email': emailLower,
+              'User Name': String(pickField_(o, ['User Name', 'Employee Name']) || ''),
+              'Role': role,
+              'Location ID': loc,
+              'Location Name': '',
+              'User Status': String(pickField_(o, ['Active Status', 'Status']) || 'Active'),
+              'Permission': perm,
+              'Remarks': String(pickField_(o, ['Department']) || ''),
+              'Created By': 'Migration from User Access',
+              'Created Date': now,
+              'Modified By': 'Migration from User Access',
+              'Modified Date': now,
+            },
+            modulePermissionsToSheetFields_(createEmptyModulePermissions_())
+          )
+        );
       });
     }
   }
@@ -631,20 +899,28 @@ function seedDefaultMastersIfEmpty_(ss) {
   const permSh = ensureUserPermissionsSheet_(ss);
   if (permSh && permSh.getLastRow() <= 1) {
     const now = new Date().toISOString();
-    appendRowByHeaders_(permSh, SHEET_HEADERS['User Permissions'], {
-      'User ID': 'USR-001',
-      'Employee Name': 'Magic Bus Admin',
-      'Email ID': 'sanju.kumar@magicbusindia.org',
-      'Location': STOCK_CONFIG.ALL_LOCATIONS,
-      'Role': 'Admin',
-      'Permission': 'Full Access',
-      'Status': 'Active',
-      'Added Date': now,
-      'Added By': 'System',
-      'Modified Date': now,
-      'Modified By': 'System',
-      'Remarks': 'Initial Administrator account',
-    });
+    appendRowByHeaders_(
+      permSh,
+      SHEET_HEADERS['User Permissions'],
+      Object.assign(
+        {
+          'User ID': 'USR-001',
+          'User Email': 'sanju.kumar@magicbusindia.org',
+          'User Name': 'Magic Bus Admin',
+          'Role': 'Admin',
+          'Location ID': STOCK_CONFIG.ALL_LOCATIONS,
+          'Location Name': STOCK_CONFIG.ALL_LOCATIONS,
+          'User Status': 'Active',
+          'Permission': 'Full Access',
+          'Remarks': 'Initial Administrator account',
+          'Created By': 'System',
+          'Created Date': now,
+          'Modified By': 'System',
+          'Modified Date': now,
+        },
+        modulePermissionsToSheetFields_(createFullModulePermissions_())
+      )
+    );
   }
 
   const setSh = ss.getSheetByName(STOCK_CONFIG.SHEETS.SETTINGS);
@@ -696,7 +972,7 @@ function doGet(e) {
     if (actionLower === 'stockhealth' || actionLower === 'health') {
       const ssHealth = getSpreadsheet_();
       const healthUser = authenticateToken_(ssHealth, params.token, null, params.sharedSecret);
-      requireRole_(healthUser, ['Administrator', 'Stock Manager', 'Approver', 'Viewer']);
+      requireAnyGranularPermission_(healthUser, ['settings.manage', 'audit.view', 'dashboard.view']);
       return jsonResponse_(stockHandleHealthCheck_());
     }
 
@@ -804,20 +1080,21 @@ function handleStockGet_(rawAction, params) {
     return { ok: true, instructions: readInstructions_(ss) };
   }
   if (actionLower === 'getschema') {
-    requireRole_(user, ['Admin', 'Store Manager']);
+    requireAnyGranularPermission_(user, ['settings.manage', 'audit.view']);
     return { ok: true, schema: auditSheetHeaders_(ss), expectedHeaders: SHEET_HEADERS };
   }
   if (actionLower === 'validatedatabase') {
-    requireRole_(user, ['Admin']);
+    requireAnyGranularPermission_(user, ['backups.manage', 'settings.manage']);
     return validateStockDatabase();
   }
   if (actionLower === 'getlocationstock') {
-    requireModulePermission_(user, 'reports', 'read');
+    requireAnyGranularPermission_(user, ['locationWiseReport.view', 'stockSummary.view', 'reports.view', 'dashboard.view']);
     assertQueryLocationAllowed_(user, params.locationId || '', ss);
     const dbLoc = scopeDatabasePayloadForUser_(buildFullDatabasePayload_(ss), user);
     return Object.assign({ ok: true }, getLocationStockPayloadGas_(dbLoc, enforceQueryLocation_(user, params || {})));
   }
   if (actionLower === 'getvariants') {
+    requireAnyGranularPermission_(user, ['variants.view', 'items.view', 'opening.view', 'opening.add', 'inwards.view', 'inwards.add', 'outwards.view', 'outwards.add', 'transfers.view', 'transfers.add']);
     const itemId = String(params.itemId || '').trim();
     const activeOnly = String(params.activeOnly || '').toLowerCase() === 'true';
     const variants = readVariants_(ss).filter(function (v) {
@@ -828,6 +1105,7 @@ function handleStockGet_(rawAction, params) {
     return { ok: true, variants: variants };
   }
   if (actionLower === 'getvariantstock') {
+    requireAnyGranularPermission_(user, ['stockSummary.view', 'stockRegister.view', 'outwards.view', 'outwards.add', 'transfers.view', 'transfers.add', 'inwards.view', 'inwards.add']);
     const projectId = String(params.projectId || '').trim();
     const itemId = String(params.itemId || '').trim();
     const variantId = String(params.variantId || '').trim();
@@ -840,14 +1118,15 @@ function handleStockGet_(rawAction, params) {
     return Object.assign({ ok: true, projectId: projectId, itemId: itemId, variantId: variantId }, bal);
   }
   if (actionLower === 'getinwardsstock') {
-    requireModulePermission_(user, 'inwards', 'read');
+    requireGranularPermission_(user, 'inwards.view');
     const locations = readLocations_(ss);
     const projMapIn = {};
     readProjects_(ss).forEach(function (p) { projMapIn[p.projectId] = p.projectName; });
     const itemMapIn = {};
     readItems_(ss).forEach(function (it) { itemMapIn[it.itemId] = it; });
     const inwardsRows = readInwardsStock_(ss).filter(function (r) {
-      return isRecordVisibleForUserLocation_(user, r.locationId, r.receivingLocation, locations);
+      return isRecordVisibleForUserLocation_(user, r.locationId, r.receivingLocation, locations) &&
+        hasGranularPermission_(user, 'inwards.view', r.locationId);
     }).map(function (r) {
       const it = itemMapIn[r.itemId];
       return Object.assign({}, r, {
@@ -863,7 +1142,7 @@ function handleStockGet_(rawAction, params) {
     );
   }
   if (actionLower === 'getoutwardsstock') {
-    requireModulePermission_(user, 'outwards', 'read');
+    requireGranularPermission_(user, 'outwards.view');
     const locations = readLocations_(ss);
     const projMapOut = {};
     readProjects_(ss).forEach(function (p) { projMapOut[p.projectId] = p.projectName; });
@@ -872,7 +1151,8 @@ function handleStockGet_(rawAction, params) {
     const empMapOut = {};
     readEmployees_(ss).forEach(function (em) { empMapOut[em.employeeId] = em.employeeName; });
     const outwardsRows = readOutwardsStock_(ss).filter(function (r) {
-      return isRecordVisibleForUserLocation_(user, r.locationId, r.locationName, locations);
+      return isRecordVisibleForUserLocation_(user, r.locationId, r.locationName, locations) &&
+        hasGranularPermission_(user, 'outwards.view', r.locationId);
     }).map(function (r) {
       const it = itemMapOut[r.itemId];
       return Object.assign({}, r, {
@@ -889,13 +1169,14 @@ function handleStockGet_(rawAction, params) {
     );
   }
   if (actionLower === 'getinterprojecttransfers') {
-    requireModulePermission_(user, 'transfers', 'read');
+    requireGranularPermission_(user, 'transfers.view');
     const locations = readLocations_(ss);
     const trfRows = buildEnrichedTransfers_(ss).filter(function (t) {
-      return (
-        isRecordVisibleForUserLocation_(user, t.sourceLocationId, t.sourceLocationName, locations) ||
-        isRecordVisibleForUserLocation_(user, t.destinationLocationId, t.destinationLocationName, locations)
-      );
+      const srcOk = isRecordVisibleForUserLocation_(user, t.sourceLocationId, t.sourceLocationName, locations) &&
+        hasGranularPermission_(user, 'transfers.view', t.sourceLocationId);
+      const dstOk = isRecordVisibleForUserLocation_(user, t.destinationLocationId, t.destinationLocationName, locations) &&
+        hasGranularPermission_(user, 'transfers.view', t.destinationLocationId);
+      return srcOk || dstOk;
     });
     const pagedTrf = paginateRows_(trfRows, params);
     return Object.assign(
@@ -904,7 +1185,7 @@ function handleStockGet_(rawAction, params) {
     );
   }
   if (actionLower === 'getstocksummary') {
-    requireModulePermission_(user, 'reports', 'read');
+    requireAnyGranularPermission_(user, ['stockSummary.view', 'stockRegister.view', 'dashboard.view', 'reports.view']);
     assertQueryLocationAllowed_(user, params.locationId || '', ss);
     const db = scopeDatabasePayloadForUser_(buildFullDatabasePayload_(ss), user);
     return {
@@ -919,7 +1200,7 @@ function handleStockGet_(rawAction, params) {
     };
   }
   if (actionLower === 'getstockledger') {
-    requireModulePermission_(user, 'reports', 'read');
+    requireAnyGranularPermission_(user, ['stockRegister.view', 'transactionHistory.view', 'reports.view']);
     assertQueryLocationAllowed_(user, params.locationId || '', ss);
     const db = scopeDatabasePayloadForUser_(buildFullDatabasePayload_(ss), user);
     return {
@@ -933,20 +1214,29 @@ function handleStockGet_(rawAction, params) {
     };
   }
   if (actionLower === 'getreports') {
-    requireModulePermission_(user, 'reports', 'read');
+    const rType = params.reportType || 'category-stock';
+    if (!canUserAccessReportType_(user, rType)) {
+      throw new Error(AUTH_MESSAGES_.FORBIDDEN);
+    }
+    const wantsExport = String(params.export || '').toLowerCase() === '1' ||
+      String(params.export || '').toLowerCase() === 'true' ||
+      Boolean(params.format);
+    if (wantsExport) {
+      requireGranularPermission_(user, 'reports.export');
+    }
     assertQueryLocationAllowed_(user, params.locationId || '', ss);
     const db = scopeDatabasePayloadForUser_(buildFullDatabasePayload_(ss), user);
     return {
       ok: true,
-      report: generateServerReport_(db, params.reportType || 'category-stock', enforceQueryLocation_(user, params)),
+      report: generateServerReport_(db, rType, enforceQueryLocation_(user, params)),
     };
   }
   if (actionLower === 'getdocument') {
-    requireModulePermission_(user, 'documents', 'read');
+    requireGranularPermission_(user, 'documents.view');
     return { ok: true, document: retrieveDriveDocument_(params.fileId) };
   }
   if (actionLower === 'getauditlogs') {
-    requireModulePermission_(user, 'audit', 'read');
+    requireGranularPermission_(user, 'audit.view');
     const pagedAudit = paginateRows_(readAuditLogs_(ss), params);
     return Object.assign(
       { ok: true, auditLogs: pagedAudit.rows },
@@ -1036,17 +1326,16 @@ function doPost(e) {
       case 'getInstructions':
         return jsonResponse_({ ok: true, instructions: readInstructions_(ss) });
       case 'getSchema':
-        requireRole_(user, ['Admin', 'Store Manager']);
+        requireAnyGranularPermission_(user, ['settings.manage', 'audit.view']);
         return jsonResponse_({ ok: true, schema: auditSheetHeaders_(ss), expectedHeaders: SHEET_HEADERS });
       case 'validateDatabase':
-        requireRole_(user, ['Admin']);
+        requireAnyGranularPermission_(user, ['backups.manage', 'settings.manage']);
         return jsonResponse_(validateStockDatabase());
       case 'backupAndValidate':
-        requireModulePermission_(user, 'backups', 'write');
-        requireRole_(user, ['Admin']);
+        requireGranularPermission_(user, 'backups.manage');
         return jsonResponse_(backupAndValidateDatabase(user.userName));
       case 'getStockSummary': {
-        requireModulePermission_(user, 'reports', 'read');
+        requireAnyGranularPermission_(user, ['stockSummary.view', 'stockRegister.view', 'dashboard.view', 'reports.view']);
         assertQueryLocationAllowed_(user, (payload.filter && payload.filter.locationId) || payload.locationId || '', ss);
         const dbSummary = scopeDatabasePayloadForUser_(buildFullDatabasePayload_(ss), user);
         return jsonResponse_({
@@ -1056,6 +1345,7 @@ function doPost(e) {
         });
       }
       case 'getVariantStock': {
+        requireAnyGranularPermission_(user, ['stockSummary.view', 'stockRegister.view', 'outwards.view', 'outwards.add', 'transfers.view', 'transfers.add', 'inwards.view', 'inwards.add']);
         const filterObj = payload.filter || payload;
         const pId = String((filterObj && filterObj.projectId) || '').trim();
         const iId = String((filterObj && filterObj.itemId) || '').trim();
@@ -1084,19 +1374,18 @@ function doPost(e) {
         return jsonResponse_(Object.assign({ ok: true, projectId: pId, itemId: iId, variantId: vId }, projectBal));
       }
       case 'getLocationStock': {
-        requireModulePermission_(user, 'reports', 'read');
+        requireAnyGranularPermission_(user, ['locationWiseReport.view', 'stockSummary.view', 'reports.view', 'dashboard.view']);
         assertQueryLocationAllowed_(user, (payload.filter && payload.filter.locationId) || payload.locationId || '', ss);
         const dbLoc = scopeDatabasePayloadForUser_(buildFullDatabasePayload_(ss), user);
         return jsonResponse_(Object.assign({ ok: true }, getLocationStockPayloadGas_(dbLoc, enforceQueryLocation_(user, payload || {}))));
       }
       case 'refreshStockSummary': {
-        requireModulePermission_(user, 'reports', 'write');
-        requireRole_(user, ['Admin', 'Store Manager']);
+        requireAnyGranularPermission_(user, ['stockSummary.view', 'reports.view', 'settings.manage']);
         const refreshed = refreshStockSummarySheet_(ss);
         return jsonResponse_({ ok: true, stockSummary: refreshed, count: refreshed.length });
       }
       case 'getAuditLogs': {
-        requireModulePermission_(user, 'audit', 'read');
+        requireGranularPermission_(user, 'audit.view');
         const pagedAuditPost = paginateRows_(readAuditLogs_(ss), payload);
         return jsonResponse_(
           Object.assign(
@@ -1108,15 +1397,14 @@ function doPost(e) {
 
       // Master Data
       case 'createItem':
-        requireModulePermission_(user, 'masters', 'write');
-        requireRole_(user, ['Admin', 'Store Manager']);
+        requireGranularPermission_(user, 'items.add');
         return jsonResponse_({ ok: true, data: createItem_(ss, payload.data, user) });
       case 'updateItem':
-        requireModulePermission_(user, 'masters', 'write');
-        requireRole_(user, ['Admin', 'Store Manager']);
+        requireGranularPermission_(user, 'items.edit');
         return jsonResponse_({ ok: true, data: updateItem_(ss, payload.itemId, payload.data, user) });
 
       case 'getVariants': {
+        requireAnyGranularPermission_(user, ['variants.view', 'items.view', 'opening.view', 'opening.add', 'inwards.view', 'inwards.add', 'outwards.view', 'outwards.add', 'transfers.view', 'transfers.add']);
         const fVar = payload.filter || {};
         const itemIdF = String(fVar.itemId || payload.itemId || '').trim();
         const activeOnlyF = Boolean(fVar.activeOnly || payload.activeOnly);
@@ -1128,50 +1416,39 @@ function doPost(e) {
         return jsonResponse_({ ok: true, variants: variants });
       }
       case 'createVariant':
-        requireModulePermission_(user, 'masters', 'write');
-        requireRole_(user, ['Admin', 'Store Manager']);
+        requireGranularPermission_(user, 'variants.add');
         return jsonResponse_({ ok: true, data: createVariant_(ss, payload.data, user) });
       case 'updateVariant':
-        requireModulePermission_(user, 'masters', 'write');
-        requireRole_(user, ['Admin', 'Store Manager']);
+        requireGranularPermission_(user, 'variants.edit');
         return jsonResponse_({ ok: true, data: updateVariant_(ss, payload.variantId, payload.data, user) });
       case 'assignHistoricalVariant':
-        requireModulePermission_(user, 'masters', 'write');
-        requireRole_(user, ['Admin']);
+        requireGranularPermission_(user, 'variants.edit');
         return jsonResponse_({ ok: true, data: assignHistoricalVariant_(ss, payload.data || payload, user) });
 
       case 'createProject':
-        requireModulePermission_(user, 'masters', 'write');
-        requireRole_(user, ['Admin']);
+        requireGranularPermission_(user, 'projects.add');
         return jsonResponse_({ ok: true, data: createProject_(ss, payload.data, user) });
       case 'updateProject':
-        requireModulePermission_(user, 'masters', 'write');
-        requireRole_(user, ['Admin']);
+        requireGranularPermission_(user, 'projects.edit');
         return jsonResponse_({ ok: true, data: updateProject_(ss, payload.projectId, payload.data, user) });
       case 'importProjects':
-        requireModulePermission_(user, 'masters', 'write');
-        requireRole_(user, ['Admin']);
+        requireGranularPermission_(user, 'projects.add');
         return jsonResponse_({ ok: true, data: importProjects_(ss, payload.rows || [], user) });
 
       case 'createCategory':
-        requireModulePermission_(user, 'masters', 'write');
-        requireRole_(user, ['Admin', 'Store Manager']);
+        requireGranularPermission_(user, 'categories.add');
         return jsonResponse_({ ok: true, data: createCategory_(ss, payload.data, user) });
       case 'createUnit':
-        requireModulePermission_(user, 'masters', 'write');
-        requireRole_(user, ['Admin', 'Store Manager']);
+        requireGranularPermission_(user, 'units.add');
         return jsonResponse_({ ok: true, data: createUnit_(ss, payload.data) });
       case 'createEmployee':
-        requireModulePermission_(user, 'masters', 'write');
-        requireRole_(user, ['Admin', 'Store Manager', 'Store Officer']);
+        requireGranularPermission_(user, 'employees.add');
         return jsonResponse_({ ok: true, data: createEmployee_(ss, payload.data, user) });
       case 'updateEmployee':
-        requireModulePermission_(user, 'masters', 'write');
-        requireRole_(user, ['Admin', 'Store Manager']);
+        requireGranularPermission_(user, 'employees.edit');
         return jsonResponse_({ ok: true, data: updateEmployee_(ss, payload.employeeId, payload.data, user) });
       case 'deleteEmployee':
-        requireModulePermission_(user, 'masters', 'write');
-        requireRole_(user, ['Admin', 'Store Manager']);
+        requireGranularPermission_(user, 'employees.delete');
         return jsonResponse_({ ok: true, data: deleteEmployee_(ss, payload.employeeId, user) });
       case 'getLocations': {
         const activeOnlyLoc = Boolean((payload.filter && payload.filter.activeOnly) || payload.activeOnly);
@@ -1185,31 +1462,26 @@ function doPost(e) {
         });
       }
       case 'createLocation':
-        requireModulePermission_(user, 'masters', 'write');
-        requireRole_(user, ['Admin']);
+        requireGranularPermission_(user, 'locations.add');
         return jsonResponse_({ ok: true, data: createLocation_(ss, payload.data, user) });
       case 'updateLocation':
-        requireModulePermission_(user, 'masters', 'write');
-        requireRole_(user, ['Admin']);
+        requireGranularPermission_(user, 'locations.edit');
         return jsonResponse_({ ok: true, data: updateLocation_(ss, payload.locationId, payload.data, user) });
 
       // Opening Stock
       case 'addOpeningStock':
-        requireModulePermission_(user, 'opening', 'write');
-        requireRole_(user, ['Admin', 'Store Manager', 'Store Officer']);
-        assertPayloadLocationAllowed_(user, payload.data && payload.data.locationId, payload.data && payload.data.locationName, ss);
+        assertPayloadLocationAllowed_(user, payload.data && payload.data.locationId, payload.data && payload.data.locationName, ss, 'opening.add');
         return jsonResponse_(
           executeIdempotentWrite_('addOpeningStock', user, payload, function () {
             return { ok: true, data: addOpeningStock_(ss, payload.data, user) };
           })
         );
       case 'editOpeningStock': {
-        requireModulePermission_(user, 'opening', 'write');
-        requireRole_(user, ['Admin']);
+        requireGranularPermission_(user, 'opening.edit');
         const existingOp = readOpeningStock_(ss).find(function (o) { return o.openingEntryId === payload.openingEntryId; });
-        if (existingOp) assertPayloadLocationAllowed_(user, existingOp.locationId, existingOp.locationName, ss);
+        if (existingOp) assertPayloadLocationAllowed_(user, existingOp.locationId, existingOp.locationName, ss, 'opening.edit');
         if (payload.data && (payload.data.locationId || payload.data.locationName)) {
-          assertPayloadLocationAllowed_(user, payload.data.locationId, payload.data.locationName, ss);
+          assertPayloadLocationAllowed_(user, payload.data.locationId, payload.data.locationName, ss, 'opening.edit');
         }
         return jsonResponse_({
           ok: true,
@@ -1219,14 +1491,15 @@ function doPost(e) {
 
       // Inward Stock / GRN
       case 'getInwardsStock': {
-        requireModulePermission_(user, 'inwards', 'read');
+        requireGranularPermission_(user, 'inwards.view');
         const locsIn = readLocations_(ss);
         const projMapIn = {};
         readProjects_(ss).forEach(function (p) { projMapIn[p.projectId] = p.projectName; });
         const itemMapIn = {};
         readItems_(ss).forEach(function (it) { itemMapIn[it.itemId] = it; });
         const inwardsRows = readInwardsStock_(ss).filter(function (r) {
-          return isRecordVisibleForUserLocation_(user, r.locationId, r.receivingLocation, locsIn);
+          return isRecordVisibleForUserLocation_(user, r.locationId, r.receivingLocation, locsIn) &&
+            hasGranularPermission_(user, 'inwards.view', r.locationId);
         }).map(function (r) {
           const it = itemMapIn[r.itemId];
           return Object.assign({}, r, {
@@ -1244,19 +1517,16 @@ function doPost(e) {
         );
       }
       case 'createInward':
-        requireModulePermission_(user, 'inwards', 'write');
-        requireRole_(user, ['Admin', 'Store Manager', 'Store Officer']);
-        assertPayloadLocationAllowed_(user, payload.data && payload.data.locationId, payload.data && payload.data.receivingLocation, ss);
+        assertPayloadLocationAllowed_(user, payload.data && payload.data.locationId, payload.data && payload.data.receivingLocation, ss, 'inwards.add');
         return jsonResponse_(
           executeIdempotentWrite_('createInward', user, payload, function () {
             return { ok: true, data: createInward_(ss, payload.data, user) };
           })
         );
       case 'updateInwardStatus': {
-        requireModulePermission_(user, 'inwards', 'write');
-        requireRole_(user, ['Admin', 'Store Manager', 'Store Officer']);
+        requireGranularPermission_(user, 'inwards.edit');
         const existingIn = readInwardsStock_(ss).find(function (r) { return r.inwardEntryId === payload.inwardEntryId; });
-        if (existingIn) assertPayloadLocationAllowed_(user, existingIn.locationId, existingIn.receivingLocation, ss);
+        if (existingIn) assertPayloadLocationAllowed_(user, existingIn.locationId, existingIn.receivingLocation, ss, 'inwards.edit');
         return jsonResponse_({
           ok: true,
           data: updateInwardStatus_(ss, payload.inwardEntryId, payload.data, user),
@@ -1265,7 +1535,7 @@ function doPost(e) {
 
       // Outward Stock / Issue
       case 'getOutwardsStock': {
-        requireModulePermission_(user, 'outwards', 'read');
+        requireGranularPermission_(user, 'outwards.view');
         const locsOut = readLocations_(ss);
         const projMapOut = {};
         readProjects_(ss).forEach(function (p) { projMapOut[p.projectId] = p.projectName; });
@@ -1274,7 +1544,8 @@ function doPost(e) {
         const empMapOut = {};
         readEmployees_(ss).forEach(function (em) { empMapOut[em.employeeId] = em.employeeName; });
         const outwardsRows = readOutwardsStock_(ss).filter(function (r) {
-          return isRecordVisibleForUserLocation_(user, r.locationId, r.locationName, locsOut);
+          return isRecordVisibleForUserLocation_(user, r.locationId, r.locationName, locsOut) &&
+            hasGranularPermission_(user, 'outwards.view', r.locationId);
         }).map(function (r) {
           const it = itemMapOut[r.itemId];
           return Object.assign({}, r, {
@@ -1293,19 +1564,16 @@ function doPost(e) {
         );
       }
       case 'createOutward':
-        requireModulePermission_(user, 'outwards', 'write');
-        requireRole_(user, ['Admin', 'Store Manager', 'Store Officer']);
-        assertPayloadLocationAllowed_(user, payload.data && payload.data.locationId, payload.data && payload.data.locationName, ss);
+        assertPayloadLocationAllowed_(user, payload.data && payload.data.locationId, payload.data && payload.data.locationName, ss, 'outwards.add');
         return jsonResponse_(
           executeIdempotentWrite_('createOutward', user, payload, function () {
             return { ok: true, data: createOutward_(ss, payload.data, user) };
           })
         );
       case 'outwardAction': {
-        requireModulePermission_(user, 'outwards', 'write');
-        requireRole_(user, ['Admin', 'Store Manager', 'Store Officer']);
+        requireGranularPermission_(user, 'outwards.edit');
         const existingOutAct = readOutwardsStock_(ss).find(function (r) { return r.issueNumber === payload.issueNumber; });
-        if (existingOutAct) assertPayloadLocationAllowed_(user, existingOutAct.locationId, existingOutAct.locationName, ss);
+        if (existingOutAct) assertPayloadLocationAllowed_(user, existingOutAct.locationId, existingOutAct.locationName, ss, 'outwards.edit');
         return jsonResponse_(
           executeIdempotentWrite_('outwardAction', user, payload, function () {
             return {
@@ -1316,12 +1584,11 @@ function doPost(e) {
         );
       }
       case 'updateOutward': {
-        requireModulePermission_(user, 'outwards', 'write');
-        requireRole_(user, ['Admin', 'Store Manager', 'Store Officer']);
+        requireGranularPermission_(user, 'outwards.edit');
         const existingOutUpd = readOutwardsStock_(ss).find(function (r) { return r.issueNumber === payload.issueNumber; });
-        if (existingOutUpd) assertPayloadLocationAllowed_(user, existingOutUpd.locationId, existingOutUpd.locationName, ss);
+        if (existingOutUpd) assertPayloadLocationAllowed_(user, existingOutUpd.locationId, existingOutUpd.locationName, ss, 'outwards.edit');
         if (payload.data && (payload.data.locationId || payload.data.locationName)) {
-          assertPayloadLocationAllowed_(user, payload.data.locationId, payload.data.locationName, ss);
+          assertPayloadLocationAllowed_(user, payload.data.locationId, payload.data.locationName, ss, 'outwards.edit');
         }
         return jsonResponse_({
           ok: true,
@@ -1329,10 +1596,9 @@ function doPost(e) {
         });
       }
       case 'upsertOutwards':
-        requireModulePermission_(user, 'outwards', 'write');
-        requireRole_(user, ['Admin', 'Store Manager', 'Store Officer']);
+        requireAnyGranularPermission_(user, ['outwards.add', 'outwards.edit']);
         (payload.entries || []).forEach(function (entry) {
-          assertPayloadLocationAllowed_(user, entry && entry.locationId, entry && entry.locationName, ss);
+          assertPayloadLocationAllowed_(user, entry && entry.locationId, entry && entry.locationName, ss, hasGranularPermission_(user, 'outwards.add', entry && entry.locationId) ? 'outwards.add' : 'outwards.edit');
         });
         return jsonResponse_({
           ok: true,
@@ -1341,13 +1607,14 @@ function doPost(e) {
 
       // Inter-Project Stock Transfers
       case 'getInterProjectTransfers': {
-        requireModulePermission_(user, 'transfers', 'read');
+        requireGranularPermission_(user, 'transfers.view');
         const locsTrf = readLocations_(ss);
         const visibleTrf = buildEnrichedTransfers_(ss).filter(function (t) {
-          return (
-            isRecordVisibleForUserLocation_(user, t.sourceLocationId, t.sourceLocationName, locsTrf) ||
-            isRecordVisibleForUserLocation_(user, t.destinationLocationId, t.destinationLocationName, locsTrf)
-          );
+          const srcOk = isRecordVisibleForUserLocation_(user, t.sourceLocationId, t.sourceLocationName, locsTrf) &&
+            hasGranularPermission_(user, 'transfers.view', t.sourceLocationId);
+          const dstOk = isRecordVisibleForUserLocation_(user, t.destinationLocationId, t.destinationLocationName, locsTrf) &&
+            hasGranularPermission_(user, 'transfers.view', t.destinationLocationId);
+          return srcOk || dstOk;
         });
         const pagedTrfPost = paginateRows_(visibleTrf, payload);
         return jsonResponse_(
@@ -1358,31 +1625,24 @@ function doPost(e) {
         );
       }
       case 'createTransfer':
-        requireModulePermission_(user, 'transfers', 'write');
-        requireRole_(user, ['Admin', 'Store Manager', 'Store Officer']);
-        if (!isGlobalLocationAccess_(user)) {
-          const locsCreateTrf = readLocations_(ss);
-          const srcOk = isRecordVisibleForUserLocation_(user, payload.data && payload.data.sourceLocationId, payload.data && payload.data.sourceLocationName, locsCreateTrf);
-          const dstOk = isRecordVisibleForUserLocation_(user, payload.data && payload.data.destinationLocationId, payload.data && payload.data.destinationLocationName, locsCreateTrf);
-          if (!srcOk && !dstOk) {
-            throw new Error('Access denied. Your account is restricted to its assigned Location.');
-          }
-        }
+        assertPayloadLocationAllowed_(user, payload.data && payload.data.sourceLocationId, '', ss, 'transfers.add');
         return jsonResponse_(
           executeIdempotentWrite_('createTransfer', user, payload, function () {
             return { ok: true, data: createTransfer_(ss, payload.data, user) };
           })
         );
       case 'transferAction': {
-        requireModulePermission_(user, 'transfers', 'write');
-        requireRole_(user, ['Admin', 'Store Manager', 'Store Officer']);
+        requireGranularPermission_(user, 'transfers.edit');
         const existingTrfAct = readInterProjectTransfers_(ss).find(function (t) { return t.transferNumber === payload.transferNumber; });
         if (existingTrfAct && !isGlobalLocationAccess_(user)) {
           const locsTA = readLocations_(ss);
-          const srcOk = isRecordVisibleForUserLocation_(user, existingTrfAct.sourceLocationId, existingTrfAct.sourceLocationName, locsTA);
-          const dstOk = isRecordVisibleForUserLocation_(user, existingTrfAct.destinationLocationId, existingTrfAct.destinationLocationName, locsTA);
-          if (!srcOk && !dstOk) {
-            throw new Error('Access denied. Your account is restricted to its assigned Location.');
+          const actName = String((payload.data && payload.data.action) || '').trim().toLowerCase();
+          const srcOk = isRecordVisibleForUserLocation_(user, existingTrfAct.sourceLocationId, '', locsTA) &&
+            hasGranularPermission_(user, 'transfers.edit', existingTrfAct.sourceLocationId);
+          const dstOk = isRecordVisibleForUserLocation_(user, existingTrfAct.destinationLocationId, '', locsTA) &&
+            hasGranularPermission_(user, 'transfers.edit', existingTrfAct.destinationLocationId);
+          if (actName === 'receive' ? (!srcOk && !dstOk) : !srcOk) {
+            throw new Error(AUTH_MESSAGES_.LOCATION_DENIED);
           }
         }
         return jsonResponse_(
@@ -1395,15 +1655,20 @@ function doPost(e) {
         );
       }
       case 'updateTransfer': {
-        requireModulePermission_(user, 'transfers', 'write');
-        requireRole_(user, ['Admin', 'Store Manager', 'Store Officer']);
+        requireGranularPermission_(user, 'transfers.edit');
         const existingTrfUpd = readInterProjectTransfers_(ss).find(function (t) { return t.transferNumber === payload.transferNumber; });
         if (existingTrfUpd && !isGlobalLocationAccess_(user)) {
           const locsTU = readLocations_(ss);
-          const srcOk = isRecordVisibleForUserLocation_(user, existingTrfUpd.sourceLocationId, existingTrfUpd.sourceLocationName, locsTU);
-          const dstOk = isRecordVisibleForUserLocation_(user, existingTrfUpd.destinationLocationId, existingTrfUpd.destinationLocationName, locsTU);
-          if (!srcOk && !dstOk) {
-            throw new Error('Access denied. Your account is restricted to its assigned Location.');
+          const srcOk = isRecordVisibleForUserLocation_(user, existingTrfUpd.sourceLocationId, '', locsTU) &&
+            hasGranularPermission_(user, 'transfers.edit', existingTrfUpd.sourceLocationId);
+          if (!srcOk) {
+            throw new Error(AUTH_MESSAGES_.LOCATION_DENIED);
+          }
+          if (payload.data && payload.data.sourceLocationId) {
+            if (!isRecordVisibleForUserLocation_(user, payload.data.sourceLocationId, '', locsTU) ||
+              !hasGranularPermission_(user, 'transfers.edit', payload.data.sourceLocationId)) {
+              throw new Error(AUTH_MESSAGES_.LOCATION_DENIED);
+            }
           }
         }
         return jsonResponse_({
@@ -1412,8 +1677,10 @@ function doPost(e) {
         });
       }
       case 'upsertTransfers':
-        requireModulePermission_(user, 'transfers', 'write');
-        requireRole_(user, ['Admin', 'Store Manager', 'Store Officer']);
+        requireAnyGranularPermission_(user, ['transfers.add', 'transfers.edit']);
+        (payload.entries || []).forEach(function (entry) {
+          assertPayloadLocationAllowed_(user, entry && entry.sourceLocationId, '', ss, hasGranularPermission_(user, 'transfers.add', entry && entry.sourceLocationId) ? 'transfers.add' : 'transfers.edit');
+        });
         return jsonResponse_({
           ok: true,
           data: upsertTransfers_(ss, payload.entries, user),
@@ -1421,7 +1688,7 @@ function doPost(e) {
 
       // Number Generation
       case 'generateNumber':
-        requireRole_(user, ['Admin', 'Store Manager', 'Store Officer']);
+        requireAnyGranularPermission_(user, ['inwards.add', 'inwards.edit', 'outwards.add', 'outwards.edit', 'transfers.add', 'transfers.edit']);
         return jsonResponse_({
           ok: true,
           number: generateSequentialNumber_(
@@ -1433,24 +1700,21 @@ function doPost(e) {
 
       // PDF Upload, Retrieval & Extraction
       case 'uploadDocument':
-        requireModulePermission_(user, 'documents', 'write');
-        requireRole_(user, ['Admin', 'Store Manager', 'Store Officer']);
+        requireGranularPermission_(user, 'documents.add');
         return jsonResponse_({ ok: true, data: uploadDriveDocument_(ss, payload, user) });
       case 'getDocument':
-        requireModulePermission_(user, 'documents', 'read');
+        requireGranularPermission_(user, 'documents.view');
         return jsonResponse_({ ok: true, data: retrieveDriveDocument_(payload.fileId) });
       case 'extractPoPdf':
-        requireModulePermission_(user, 'inwards', 'write');
-        requireRole_(user, ['Admin', 'Store Manager', 'Store Officer']);
+        requireAnyGranularPermission_(user, ['inwards.add', 'inwards.edit']);
         return jsonResponse_({ ok: true, documents: processPdfBatch_(ss, payload.files || [], 'PO', user) });
       case 'extractDispatchPdf':
-        requireModulePermission_(user, 'outwards', 'write');
-        requireRole_(user, ['Admin', 'Store Manager', 'Store Officer']);
+        requireAnyGranularPermission_(user, ['outwards.add', 'outwards.edit']);
         return jsonResponse_({ ok: true, documents: processPdfBatch_(ss, payload.files || [], 'DISPATCH', user) });
 
       // Reports & Stock Calculations
       case 'getStockLedger':
-        requireModulePermission_(user, 'reports', 'read');
+        requireAnyGranularPermission_(user, ['stockRegister.view', 'transactionHistory.view', 'reports.view']);
         assertQueryLocationAllowed_(user, (payload.filter && payload.filter.locationId) || '', ss);
         return jsonResponse_({
           ok: true,
@@ -1459,17 +1723,24 @@ function doPost(e) {
             enforceQueryLocation_(user, payload.filter || {})
           ),
         });
-      case 'getReports':
-        requireModulePermission_(user, 'reports', 'read');
+      case 'getReports': {
+        const rTypePost = payload.reportType || 'category-stock';
+        if (!canUserAccessReportType_(user, rTypePost)) {
+          throw new Error(AUTH_MESSAGES_.FORBIDDEN);
+        }
+        if (payload.export === true || String(payload.export || '') === '1' || Boolean(payload.format)) {
+          requireGranularPermission_(user, 'reports.export');
+        }
         assertQueryLocationAllowed_(user, (payload.filter && payload.filter.locationId) || '', ss);
         return jsonResponse_({
           ok: true,
           report: generateServerReport_(
             scopeDatabasePayloadForUser_(buildFullDatabasePayload_(ss), user),
-            payload.reportType || 'category-stock',
+            rTypePost,
             enforceQueryLocation_(user, payload.filter || {})
           ),
         });
+      }
 
       // Users, Settings & Backups
       case 'createUser':
@@ -1481,17 +1752,17 @@ function doPost(e) {
       case 'deleteUser':
         requireUserManagementPermission_(user);
         return jsonResponse_({ ok: true, data: deleteUser_(ss, payload.userId, user, payload.hardDelete === true) });
+      case 'migrateUserPermissions':
+        requireUserManagementPermission_(user);
+        return jsonResponse_({ ok: true, migration: migrateUserPermissionsSheet_(ss, user) });
       case 'updateSettings':
-        requireModulePermission_(user, 'settings', 'write');
-        requireRole_(user, ['Admin']);
+        requireGranularPermission_(user, 'settings.manage');
         return jsonResponse_({ ok: true, data: updateSettings_(ss, payload.data, user) });
       case 'dailyBackup':
-        requireModulePermission_(user, 'backups', 'write');
-        requireRole_(user, ['Admin']);
+        requireGranularPermission_(user, 'backups.manage');
         return jsonResponse_({ ok: true, data: runDailyBackup(user.userName) });
       case 'restoreBackup':
-        requireModulePermission_(user, 'backups', 'write');
-        requireRole_(user, ['Admin']);
+        requireGranularPermission_(user, 'backups.manage');
         return jsonResponse_({ ok: true, data: restoreBackupFromDrive_(ss, payload.filename, user) });
 
       default:
@@ -1557,12 +1828,10 @@ function validateUserForLogin_(ss, emailLower) {
   }
 
   const users = readUsers_(ss);
-  const matched = users.find(function (u) {
-    return String(u.email || '').trim().toLowerCase() === emailLower;
-  });
+  const aggregated = aggregateActiveUserLocations_(users, emailLower);
 
   // SECURITY: Never auto-create an Administrator (or any) account for an unregistered email.
-  if (!matched) {
+  if (!aggregated.activeRows.length && !aggregated.inactiveRows.length) {
     appendAudit_(
       ss,
       { userId: 'UNKNOWN', userName: emailLower },
@@ -1578,13 +1847,14 @@ function validateUserForLogin_(ss, emailLower) {
     };
   }
 
-  if (String(matched.activeStatus || 'Active').toLowerCase() !== 'active') {
+  if (!aggregated.activeRows.length) {
+    const inactiveUser = aggregated.inactiveRows[0];
     appendAudit_(
       ss,
-      { userId: matched.userId, userName: matched.userName },
+      { userId: inactiveUser.userId, userName: inactiveUser.userName },
       'LOGIN_DENIED_INACTIVE',
       'UserAccount',
-      matched.userId,
+      inactiveUser.userId,
       'Blocked sign-in attempt by Inactive user'
     );
     return {
@@ -1594,19 +1864,25 @@ function validateUserForLogin_(ss, emailLower) {
     };
   }
 
+  const matched = aggregated.activeRows[0];
   const safeRole = normalizeRole_(matched.role);
   const safePerm = normalizePermission_(matched.permission, safeRole);
-  const assignedLoc = String(matched.location || '').trim() ||
-    (safeRole === 'Admin' && safePerm === 'Full Access' ? STOCK_CONFIG.ALL_LOCATIONS : '');
+  const locsDir = readLocations_(ss);
+  const scope = resolveUserLocationScope_(
+    { role: safeRole, permission: safePerm, location: aggregated.combinedLocation },
+    locsDir
+  );
 
-  if (!assignedLoc) {
+  if (!scope.hasValidLocation) {
     appendAudit_(
       ss,
       { userId: matched.userId, userName: matched.userName },
       'LOGIN_DENIED_NO_LOCATION',
       'UserAccount',
       matched.userId,
-      'Blocked sign-in attempt: active user has no assigned Location'
+      aggregated.combinedLocation
+        ? 'Blocked sign-in attempt: assigned Location ID(s) invalid or inactive in Location Master (' + aggregated.combinedLocation + ')'
+        : 'Blocked sign-in attempt: active user has no assigned Location ID'
     );
     return {
       ok: false,
@@ -1615,12 +1891,18 @@ function validateUserForLogin_(ss, emailLower) {
     };
   }
 
+  const assignedLoc = scope.isAllLocations ? STOCK_CONFIG.ALL_LOCATIONS : scope.locationIds.join(', ');
+  const merged = mergeActiveUserPermissions_(users, emailLower);
+
   return {
     ok: true,
     matched: matched,
     safeRole: safeRole,
     safePerm: safePerm,
     assignedLoc: assignedLoc,
+    locationName: resolveLocationNameById_(assignedLoc, locsDir),
+    modulePermissions: merged.modulePermissions,
+    locationPermissions: merged.locationPermissions,
   };
 }
 
@@ -1697,16 +1979,126 @@ function encodeRemarksWithModules_(remarks, permission, customModules) {
   return cleanRemarks ? cleanRemarks + ' ' + tag : tag;
 }
 
+function isAllLocationsToken_(raw) {
+  const clean = String(raw || '').trim().toLowerCase();
+  return clean === STOCK_CONFIG.ALL_LOCATIONS.toLowerCase() || clean === 'all';
+}
+
+function parseAssignedLocationTokens_(rawLocation) {
+  const raw = String(rawLocation || '').trim();
+  if (!raw) return [];
+  const seen = {};
+  const out = [];
+  raw.split(/[,;|\r\n]+/).forEach(function (part) {
+    const clean = part.trim();
+    if (!clean) return;
+    const key = clean.toLowerCase();
+    if (!seen[key]) {
+      seen[key] = true;
+      out.push(clean);
+    }
+  });
+  return out;
+}
+
+function aggregateActiveUserLocations_(users, email) {
+  const target = String(email || '').trim().toLowerCase();
+  const activeRows = [];
+  const inactiveRows = [];
+  (users || []).forEach(function (u) {
+    if (String(u.email || '').trim().toLowerCase() !== target) return;
+    if (String(u.activeStatus || 'Active').trim().toLowerCase() === 'inactive') {
+      inactiveRows.push(u);
+    } else {
+      activeRows.push(u);
+    }
+  });
+  const tokens = [];
+  const seen = {};
+  let hasExplicitAll = false;
+  activeRows.forEach(function (row) {
+    parseAssignedLocationTokens_(row.location).forEach(function (tok) {
+      if (isAllLocationsToken_(tok)) {
+        hasExplicitAll = true;
+      } else {
+        const k = tok.toLowerCase();
+        if (!seen[k]) {
+          seen[k] = true;
+          tokens.push(tok);
+        }
+      }
+    });
+  });
+  return {
+    activeRows: activeRows,
+    inactiveRows: inactiveRows,
+    hasExplicitAll: hasExplicitAll,
+    combinedLocation: hasExplicitAll ? STOCK_CONFIG.ALL_LOCATIONS : tokens.join(', '),
+  };
+}
+
 function isGlobalLocationAccess_(user) {
   if (!user) return false;
   const role = normalizeRole_(user.role);
   const perm = normalizePermission_(user.permission, user.role);
-  const loc = String(user.location || '').trim().toLowerCase();
-  return (
-    role === 'Admin' &&
-    perm === 'Full Access' &&
-    (!loc || loc === STOCK_CONFIG.ALL_LOCATIONS.toLowerCase() || loc === 'all')
-  );
+  const loc = String(user.location || '').trim();
+  if (!loc) return false;
+  return role === 'Admin' && perm === 'Full Access' && isAllLocationsToken_(loc);
+}
+
+function resolveUserLocationScope_(user, locationsDir) {
+  if (!user) {
+    return { isAllLocations: false, locationIds: [], hasValidLocation: false, invalidTokens: [] };
+  }
+  if (isGlobalLocationAccess_(user)) {
+    return { isAllLocations: true, locationIds: [], hasValidLocation: true, invalidTokens: [] };
+  }
+  const tokens = parseAssignedLocationTokens_(user.location);
+  if (!tokens.length) {
+    return { isAllLocations: false, locationIds: [], hasValidLocation: false, invalidTokens: [] };
+  }
+  const dir = Array.isArray(locationsDir) ? locationsDir : [];
+  const activeById = {};
+  if (dir.length > 0) {
+    dir.forEach(function (loc) {
+      const lid = String(loc.locationId || '').trim();
+      const status = String(loc.activeStatus || 'Active').trim().toLowerCase();
+      if (lid && status !== 'inactive') {
+        activeById[lid.toLowerCase()] = lid;
+      }
+    });
+  }
+  const locationIds = [];
+  const seen = {};
+  const invalidTokens = [];
+  tokens.forEach(function (tok) {
+    const key = tok.toLowerCase();
+    if (isAllLocationsToken_(tok)) {
+      invalidTokens.push(tok);
+      return;
+    }
+    if (dir.length > 0) {
+      const canonical = activeById[key];
+      if (canonical) {
+        const ck = canonical.toLowerCase();
+        if (!seen[ck]) {
+          seen[ck] = true;
+          locationIds.push(canonical);
+        }
+      } else {
+        invalidTokens.push(tok);
+      }
+    } else if (!seen[key]) {
+      seen[key] = true;
+      locationIds.push(tok);
+    }
+  });
+  return {
+    isAllLocations: false,
+    locationIds: locationIds,
+    hasValidLocation: locationIds.length > 0,
+    invalidTokens: invalidTokens,
+  };
 }
 
 function getAllowedModulesForUser_(user) {
@@ -1738,119 +2130,256 @@ function isReadOnlyUser_(user) {
   return normalizePermission_(user.permission, user.role) === 'Read Only';
 }
 
+function mergeActiveUserPermissions_(users, email) {
+  const agg = aggregateActiveUserLocations_(users, email);
+  const combined = createEmptyModulePermissions_();
+  const locationPermissions = {};
+  agg.activeRows.forEach(function (row) {
+    const rowPerms = normalizeModulePermissions_(row.modulePermissions);
+    GRANULAR_PERMISSION_FIELDS_.forEach(function (f) {
+      if (rowPerms[f.key] === true) combined[f.key] = true;
+    });
+    parseAssignedLocationTokens_(row.location).forEach(function (tok) {
+      const locKey = isAllLocationsToken_(tok) ? '*' : tok.toLowerCase();
+      if (!locationPermissions[locKey]) {
+        locationPermissions[locKey] = createEmptyModulePermissions_();
+      }
+      GRANULAR_PERMISSION_FIELDS_.forEach(function (f) {
+        if (rowPerms[f.key] === true) locationPermissions[locKey][f.key] = true;
+      });
+    });
+  });
+  return {
+    activeRows: agg.activeRows,
+    inactiveRows: agg.inactiveRows,
+    combinedLocation: agg.combinedLocation,
+    hasExplicitAll: agg.hasExplicitAll,
+    modulePermissions: combined,
+    locationPermissions: locationPermissions,
+  };
+}
+
+function hasGranularPermission_(user, permKey, targetLocationId) {
+  if (!user || !user.modulePermissions || typeof user.modulePermissions !== 'object') {
+    return false;
+  }
+  if (user.modulePermissions[permKey] !== true) {
+    return false;
+  }
+  const cleanLoc = String(targetLocationId || '').trim().toLowerCase();
+  if (!cleanLoc) return true;
+  const locMap = user.locationPermissions;
+  if (!locMap || typeof locMap !== 'object' || Object.keys(locMap).length === 0) {
+    return isGlobalLocationAccess_(user);
+  }
+  if (locMap['*'] && locMap['*'][permKey] === true && isGlobalLocationAccess_(user)) {
+    return true;
+  }
+  return Boolean(locMap[cleanLoc] && locMap[cleanLoc][permKey] === true);
+}
+
+function hasAnyGranularPermission_(user, permKeys, targetLocationId) {
+  return (permKeys || []).some(function (k) {
+    return hasGranularPermission_(user, k, targetLocationId);
+  });
+}
+
+function requireGranularPermission_(user, permKey, targetLocationId) {
+  if (!user) {
+    throw new Error('Authentication required. Direct public access to Magic Bus Stock Management System is disabled.');
+  }
+  if (!hasGranularPermission_(user, permKey, targetLocationId)) {
+    throw new Error(AUTH_MESSAGES_.FORBIDDEN);
+  }
+}
+
+function requireAnyGranularPermission_(user, permKeys, targetLocationId) {
+  if (!user) {
+    throw new Error('Authentication required. Direct public access to Magic Bus Stock Management System is disabled.');
+  }
+  if (!hasAnyGranularPermission_(user, permKeys, targetLocationId)) {
+    throw new Error(AUTH_MESSAGES_.FORBIDDEN);
+  }
+}
+
+function canUserAccessReportType_(user, reportType) {
+  const key = String(reportType || '').trim().toLowerCase();
+  if (key === 'low-stock') return hasAnyGranularPermission_(user, ['lowStockReport.view', 'reports.view']);
+  if (key === 'zero-stock') return hasAnyGranularPermission_(user, ['zeroStockReport.view', 'reports.view']);
+  if (key === 'project-stock') return hasAnyGranularPermission_(user, ['projectWiseReport.view', 'reports.view']);
+  if (key === 'item-stock') return hasAnyGranularPermission_(user, ['itemWiseReport.view', 'reports.view']);
+  if (key === 'location-stock' || key === 'location-summary') return hasAnyGranularPermission_(user, ['locationWiseReport.view', 'reports.view']);
+  if (key === 'stock-summary' || key === 'category-stock' || key === 'item-size-stock' || key === 'brand-stock' || key === 'color-stock') {
+    return hasAnyGranularPermission_(user, ['stockSummary.view', 'reports.view']);
+  }
+  if (key === 'stock-register' || key === 'stock-ledger' || key === 'variant-stock') {
+    return hasAnyGranularPermission_(user, ['stockRegister.view', 'reports.view']);
+  }
+  if (key === 'transaction-history' || key === 'movement-history' || key === 'issue-register' || key === 'inward-register' || key === 'opening-register' || key === 'transfer-register') {
+    return hasAnyGranularPermission_(user, ['transactionHistory.view', 'reports.view']);
+  }
+  return hasGranularPermission_(user, 'reports.view');
+}
+
+function countActivePermissionAdmins_(users, excludingUserIds) {
+  const excl = {};
+  (excludingUserIds || []).forEach(function (id) { excl[String(id).trim()] = true; });
+  let count = 0;
+  (users || []).forEach(function (u) {
+    if (u.userId && excl[String(u.userId).trim()]) return;
+    if (String(u.activeStatus || 'Active').trim().toLowerCase() === 'inactive') return;
+    if (u.modulePermissions && u.modulePermissions['userPermissions.manage'] === true) {
+      count++;
+    }
+  });
+  return count;
+}
+
 function requireModulePermission_(user, moduleKey, mode) {
   if (!user) {
     throw new Error('Authentication required. Direct public access to Magic Bus Stock Management System is disabled.');
   }
-  if (mode === 'write' && isReadOnlyUser_(user)) {
-    throw new Error(AUTH_MESSAGES_.FORBIDDEN);
-  }
-  const allowed = getAllowedModulesForUser_(user);
-  if (allowed.indexOf(moduleKey) === -1) {
+  const mapRead = {
+    dashboard: ['dashboard.view'],
+    masters: ['items.view', 'variants.view', 'categories.view', 'projects.view', 'locations.view', 'units.view', 'employees.view'],
+    opening: ['opening.view'],
+    inwards: ['inwards.view'],
+    outwards: ['outwards.view'],
+    transfers: ['transfers.view'],
+    reports: ['reports.view', 'stockSummary.view', 'stockRegister.view'],
+    documents: ['documents.view'],
+    users: ['userPermissions.manage'],
+    settings: ['settings.manage'],
+    audit: ['audit.view'],
+    backups: ['backups.manage'],
+  };
+  const mapWrite = {
+    masters: ['items.add', 'items.edit', 'variants.add', 'variants.edit', 'categories.add', 'projects.add', 'projects.edit', 'locations.add', 'locations.edit', 'units.add', 'employees.add', 'employees.edit', 'employees.delete'],
+    opening: ['opening.add', 'opening.edit', 'opening.delete'],
+    inwards: ['inwards.add', 'inwards.edit', 'inwards.delete'],
+    outwards: ['outwards.add', 'outwards.edit', 'outwards.delete'],
+    transfers: ['transfers.add', 'transfers.edit', 'transfers.delete'],
+    reports: ['reports.export', 'reports.view'],
+    documents: ['documents.add', 'documents.edit', 'documents.delete'],
+    users: ['userPermissions.manage'],
+    settings: ['settings.manage'],
+    backups: ['backups.manage'],
+  };
+  const keys = mode === 'write' ? (mapWrite[moduleKey] || []) : (mapRead[moduleKey] || []);
+  if (!keys.length || !hasAnyGranularPermission_(user, keys)) {
     throw new Error(AUTH_MESSAGES_.FORBIDDEN);
   }
 }
 
 function requireUserManagementPermission_(user) {
-  if (!user) {
-    throw new Error('Authentication required. Direct public access to Magic Bus Stock Management System is disabled.');
-  }
-  if (isReadOnlyUser_(user)) {
-    throw new Error(AUTH_MESSAGES_.FORBIDDEN);
-  }
-  const role = normalizeRole_(user.role);
-  const perm = normalizePermission_(user.permission, user.role);
-  if (role === 'Admin' && perm === 'Full Access') return;
-  if (perm === 'Custom' && (user.customModules || []).indexOf('users') !== -1) return;
-  throw new Error(AUTH_MESSAGES_.FORBIDDEN);
+  requireGranularPermission_(user, 'userPermissions.manage');
 }
 
-function isRecordVisibleForUserLocation_(user, recordLocationId, recordLocationName, locationsDir) {
-  if (isGlobalLocationAccess_(user)) return true;
-  const assignedRaw = String((user && user.location) || '').trim().toLowerCase();
-  if (!assignedRaw) return false;
-  if (assignedRaw === STOCK_CONFIG.ALL_LOCATIONS.toLowerCase() || assignedRaw === 'all') {
-    return normalizeRole_(user.role) === 'Admin' && normalizePermission_(user.permission, user.role) === 'Full Access';
-  }
-  const tokens = assignedRaw.split(',').map(function (s) { return s.trim(); }).filter(Boolean);
+function isRecordVisibleForUserLocation_(user, recordLocationId, _recordLocationName, locationsDir) {
+  const scope = resolveUserLocationScope_(user, locationsDir);
+  if (!scope.hasValidLocation) return false;
+  if (scope.isAllLocations) return true;
   const idClean = String(recordLocationId || '').trim().toLowerCase();
-  const nameClean = String(recordLocationName || '').trim().toLowerCase();
-  const candidates = [];
-  if (idClean) candidates.push(idClean);
-  if (nameClean && candidates.indexOf(nameClean) === -1) candidates.push(nameClean);
-  if (locationsDir && locationsDir.length) {
-    locationsDir.forEach(function (loc) {
-      const lid = String(loc.locationId || '').trim().toLowerCase();
-      const lname = String(loc.locationName || '').trim().toLowerCase();
-      const lcode = String(loc.locationCode || '').trim().toLowerCase();
-      if ((idClean && (idClean === lid || idClean === lcode)) || (nameClean && (nameClean === lname || nameClean === lcode))) {
-        if (lid && candidates.indexOf(lid) === -1) candidates.push(lid);
-        if (lname && candidates.indexOf(lname) === -1) candidates.push(lname);
-        if (lcode && candidates.indexOf(lcode) === -1) candidates.push(lcode);
-      }
-    });
-  }
-  return tokens.some(function (tok) { return candidates.indexOf(tok) !== -1; });
+  if (!idClean) return false;
+  return scope.locationIds.some(function (lid) {
+    return String(lid).trim().toLowerCase() === idClean;
+  });
 }
 
 function assertQueryLocationAllowed_(user, requestedLocationId, ss) {
-  if (isGlobalLocationAccess_(user)) return;
-  const req = String(requestedLocationId || '').trim();
-  if (!req || req.toLowerCase() === 'all' || req.toLowerCase() === STOCK_CONFIG.ALL_LOCATIONS.toLowerCase()) return;
   const locs = readLocations_(ss);
-  if (!isRecordVisibleForUserLocation_(user, req, req, locs)) {
+  const scope = resolveUserLocationScope_(user, locs);
+  if (!scope.hasValidLocation) {
+    throw new Error(AUTH_MESSAGES_.LOCATION_REQUIRED);
+  }
+  if (scope.isAllLocations) return;
+  const req = String(requestedLocationId || '').trim();
+  if (!req || isAllLocationsToken_(req)) return;
+  if (!isRecordVisibleForUserLocation_(user, req, '', locs)) {
     throw new Error(AUTH_MESSAGES_.LOCATION_DENIED);
   }
 }
 
-function assertPayloadLocationAllowed_(user, locationId, locationName, ss) {
-  if (isGlobalLocationAccess_(user)) return;
-  const idVal = String(locationId || '').trim();
-  const nameVal = String(locationName || '').trim();
-  if (!idVal && !nameVal) {
-    throw new Error(AUTH_MESSAGES_.LOCATION_DENIED);
+function assertPayloadLocationAllowed_(user, locationId, _locationName, ss, requiredPermission) {
+  if (requiredPermission) {
+    requireGranularPermission_(user, requiredPermission);
   }
   const locs = readLocations_(ss);
-  if (!isRecordVisibleForUserLocation_(user, idVal, nameVal, locs)) {
+  const scope = resolveUserLocationScope_(user, locs);
+  if (!scope.hasValidLocation) {
+    throw new Error(AUTH_MESSAGES_.LOCATION_REQUIRED);
+  }
+  if (scope.isAllLocations) {
+    if (requiredPermission && !hasGranularPermission_(user, requiredPermission, locationId || '')) {
+      throw new Error(AUTH_MESSAGES_.FORBIDDEN);
+    }
+    return;
+  }
+  const idVal = String(locationId || '').trim();
+  if (!idVal) {
     throw new Error(AUTH_MESSAGES_.LOCATION_DENIED);
+  }
+  if (!isRecordVisibleForUserLocation_(user, idVal, '', locs)) {
+    throw new Error(AUTH_MESSAGES_.LOCATION_DENIED);
+  }
+  if (requiredPermission && !hasGranularPermission_(user, requiredPermission, idVal)) {
+    throw new Error(AUTH_MESSAGES_.FORBIDDEN);
   }
 }
 
 function enforceQueryLocation_(user, filter) {
   const out = Object.assign({}, filter || {});
   if (!isGlobalLocationAccess_(user)) {
-    if (!out.locationId) {
-      out.locationId = user.location;
+    const req = String(out.locationId || '').trim();
+    if (!req || isAllLocationsToken_(req)) {
+      delete out.locationId;
     }
   }
   return out;
 }
 
 function scopeDatabasePayloadForUser_(db, user) {
-  if (!db || isGlobalLocationAccess_(user)) return db;
+  if (!db) return db;
   const locs = db.locations || [];
-  const openingStock = (db.openingStock || []).filter(function (o) {
-    return isRecordVisibleForUserLocation_(user, o.locationId, o.locationName, locs);
-  });
-  const inwardsStock = (db.inwardsStock || []).filter(function (i) {
-    return isRecordVisibleForUserLocation_(user, i.locationId, i.receivingLocation, locs);
-  });
-  const outwardsStock = (db.outwardsStock || []).filter(function (o) {
-    return isRecordVisibleForUserLocation_(user, o.locationId, o.locationName, locs);
-  });
-  const interProjectTransfers = (db.interProjectTransfers || []).filter(function (t) {
-    return (
-      isRecordVisibleForUserLocation_(user, t.sourceLocationId, t.sourceLocationName, locs) ||
-      isRecordVisibleForUserLocation_(user, t.destinationLocationId, t.destinationLocationName, locs)
-    );
-  });
-  const canSeeUsers = (normalizeRole_(user.role) === 'Admin' && normalizePermission_(user.permission, user.role) === 'Full Access') ||
-    (normalizePermission_(user.permission, user.role) === 'Custom' && (user.customModules || []).indexOf('users') !== -1);
+  const canSeeOpening = hasGranularPermission_(user, 'opening.view');
+  const canSeeInwards = hasGranularPermission_(user, 'inwards.view');
+  const canSeeOutwards = hasGranularPermission_(user, 'outwards.view');
+  const canSeeTransfers = hasGranularPermission_(user, 'transfers.view');
+  const canSeeDocuments = hasGranularPermission_(user, 'documents.view');
+  const canSeeAudit = hasGranularPermission_(user, 'audit.view');
+  const canSeeBackups = hasGranularPermission_(user, 'backups.manage');
+  const canSeeUsers = hasGranularPermission_(user, 'userPermissions.manage');
+  const canSeeSummary = hasAnyGranularPermission_(user, ['stockSummary.view', 'dashboard.view', 'stockRegister.view', 'reports.view']);
+
+  const openingStock = canSeeOpening ? (db.openingStock || []).filter(function (o) {
+    return isRecordVisibleForUserLocation_(user, o.locationId, o.locationName, locs) &&
+      hasGranularPermission_(user, 'opening.view', o.locationId);
+  }) : [];
+  const inwardsStock = canSeeInwards ? (db.inwardsStock || []).filter(function (i) {
+    return isRecordVisibleForUserLocation_(user, i.locationId, i.receivingLocation, locs) &&
+      hasGranularPermission_(user, 'inwards.view', i.locationId);
+  }) : [];
+  const outwardsStock = canSeeOutwards ? (db.outwardsStock || []).filter(function (o) {
+    return isRecordVisibleForUserLocation_(user, o.locationId, o.locationName, locs) &&
+      hasGranularPermission_(user, 'outwards.view', o.locationId);
+  }) : [];
+  const interProjectTransfers = canSeeTransfers ? (db.interProjectTransfers || []).filter(function (t) {
+    const srcOk = isRecordVisibleForUserLocation_(user, t.sourceLocationId, t.sourceLocationName, locs) &&
+      hasGranularPermission_(user, 'transfers.view', t.sourceLocationId);
+    const dstOk = isRecordVisibleForUserLocation_(user, t.destinationLocationId, t.destinationLocationName, locs) &&
+      hasGranularPermission_(user, 'transfers.view', t.destinationLocationId);
+    return srcOk || dstOk;
+  }) : [];
+
   return Object.assign({}, db, {
     openingStock: openingStock,
     inwardsStock: inwardsStock,
     outwardsStock: outwardsStock,
     interProjectTransfers: interProjectTransfers,
+    documents: canSeeDocuments ? (db.documents || []) : [],
+    auditLogs: canSeeAudit ? (db.auditLogs || []) : [],
+    backups: canSeeBackups ? (db.backups || []) : [],
+    stockSummary: canSeeSummary ? (db.stockSummary || []) : [],
     users: canSeeUsers ? db.users : (db.users || []).filter(function (u) { return u.userId === user.userId; }),
   });
 }
@@ -1929,8 +2458,11 @@ function handleLogin_(ss, payload) {
     role: safeRole,
     department: matched.department || '',
     location: assignedLoc,
+    locationName: check.locationName || '',
     permission: safePerm,
     customModules: matched.customModules || [],
+    modulePermissions: check.modulePermissions || createEmptyModulePermissions_(),
+    locationPermissions: check.locationPermissions || {},
     activeStatus: 'Active',
     lastLoginTime: now,
   };
@@ -1983,12 +2515,14 @@ function authenticateToken_(ss, token, operator, sharedSecret) {
       ? users.find(function (u) { return String(u.userId) === String(opObj.userId); })
       : null;
     if (matched) {
-      if (String(matched.activeStatus || 'Active').toLowerCase() !== 'active') {
+      const agg = aggregateActiveUserLocations_(users, matched.email);
+      if (!agg.activeRows.length || String(matched.activeStatus || 'Active').toLowerCase() !== 'active') {
         throw new Error(AUTH_MESSAGES_.INACTIVE);
       }
       if (!isAllowedStockEmail_(matched.email)) {
         throw new Error(AUTH_MESSAGES_.INVALID_DOMAIN);
       }
+      const mergedMatched = mergeActiveUserPermissions_(users, matched.email);
       const mRole = normalizeRole_(matched.role);
       const mPerm = normalizePermission_(matched.permission, mRole);
       return {
@@ -1997,36 +2531,43 @@ function authenticateToken_(ss, token, operator, sharedSecret) {
         email: matched.email,
         role: mRole,
         department: matched.department || '',
-        location: matched.location || (mRole === 'Admin' && mPerm === 'Full Access' ? STOCK_CONFIG.ALL_LOCATIONS : ''),
+        location: mergedMatched.combinedLocation,
+        locationName: resolveLocationNameById_(mergedMatched.combinedLocation, readLocations_(ss)),
         permission: mPerm,
         customModules: matched.customModules || [],
+        modulePermissions: mergedMatched.modulePermissions,
+        locationPermissions: mergedMatched.locationPermissions,
         activeStatus: 'Active',
       };
     }
     const opEmail = String(opObj.email || '').trim().toLowerCase();
-    const matchedByEmail = opEmail
-      ? users.find(function (u) { return String(u.email || '').trim().toLowerCase() === opEmail; })
-      : null;
-    if (matchedByEmail) {
-      if (String(matchedByEmail.activeStatus || 'Active').toLowerCase() !== 'active') {
+    if (opEmail) {
+      const mergedEmail = mergeActiveUserPermissions_(users, opEmail);
+      if (mergedEmail.activeRows.length) {
+        const matchedByEmail = mergedEmail.activeRows[0];
+        if (!isAllowedStockEmail_(matchedByEmail.email)) {
+          throw new Error(AUTH_MESSAGES_.INVALID_DOMAIN);
+        }
+        const eRole = normalizeRole_(matchedByEmail.role);
+        const ePerm = normalizePermission_(matchedByEmail.permission, eRole);
+        return {
+          userId: matchedByEmail.userId,
+          userName: matchedByEmail.userName,
+          email: matchedByEmail.email,
+          role: eRole,
+          department: matchedByEmail.department || '',
+          location: mergedEmail.combinedLocation,
+          locationName: resolveLocationNameById_(mergedEmail.combinedLocation, readLocations_(ss)),
+          permission: ePerm,
+          customModules: matchedByEmail.customModules || [],
+          modulePermissions: mergedEmail.modulePermissions,
+          locationPermissions: mergedEmail.locationPermissions,
+          activeStatus: 'Active',
+        };
+      }
+      if (aggEmail.inactiveRows.length) {
         throw new Error(AUTH_MESSAGES_.INACTIVE);
       }
-      if (!isAllowedStockEmail_(matchedByEmail.email)) {
-        throw new Error(AUTH_MESSAGES_.INVALID_DOMAIN);
-      }
-      const eRole = normalizeRole_(matchedByEmail.role);
-      const ePerm = normalizePermission_(matchedByEmail.permission, eRole);
-      return {
-        userId: matchedByEmail.userId,
-        userName: matchedByEmail.userName,
-        email: matchedByEmail.email,
-        role: eRole,
-        department: matchedByEmail.department || '',
-        location: matchedByEmail.location || (eRole === 'Admin' && ePerm === 'Full Access' ? STOCK_CONFIG.ALL_LOCATIONS : ''),
-        permission: ePerm,
-        customModules: matchedByEmail.customModules || [],
-        activeStatus: 'Active',
-      };
     }
     const role = normalizeRole_(opObj.role);
     const perm = normalizePermission_(opObj.permission, role);
@@ -2036,7 +2577,7 @@ function authenticateToken_(ss, token, operator, sharedSecret) {
       email: opObj.email ? String(opObj.email) : '',
       role: role,
       department: opObj.department ? String(opObj.department) : '',
-      location: opObj.location ? String(opObj.location) : (role === 'Admin' && perm === 'Full Access' ? STOCK_CONFIG.ALL_LOCATIONS : ''),
+      location: opObj.location ? String(opObj.location).trim() : '',
       permission: perm,
       customModules: opObj.customModules || [],
       activeStatus: 'Active',
@@ -2077,18 +2618,24 @@ function authenticateToken_(ss, token, operator, sharedSecret) {
         cache.remove('SESSION_' + cleanToken);
         throw new Error(AUTH_MESSAGES_.INVALID_DOMAIN);
       }
-      if (String(liveUser.activeStatus || 'Active').toLowerCase() !== 'active') {
+      const aggLive = aggregateActiveUserLocations_(users, liveUser.email);
+      if (!aggLive.activeRows.length || String(liveUser.activeStatus || 'Active').toLowerCase() !== 'active') {
         cache.remove('SESSION_' + cleanToken);
         throw new Error(AUTH_MESSAGES_.INACTIVE);
       }
       const liveRole = normalizeRole_(liveUser.role);
       const livePerm = normalizePermission_(liveUser.permission, liveRole);
-      const liveLoc = String(liveUser.location || '').trim() ||
-        (liveRole === 'Admin' && livePerm === 'Full Access' ? STOCK_CONFIG.ALL_LOCATIONS : '');
-      if (!liveLoc) {
+      const liveLocsDir = readLocations_(ss);
+      const mergedLive = mergeActiveUserPermissions_(users, liveUser.email);
+      const liveScope = resolveUserLocationScope_(
+        { role: liveRole, permission: livePerm, location: mergedLive.combinedLocation },
+        liveLocsDir
+      );
+      if (!liveScope.hasValidLocation) {
         cache.remove('SESSION_' + cleanToken);
         throw new Error(AUTH_MESSAGES_.LOCATION_REQUIRED);
       }
+      const liveLoc = liveScope.isAllLocations ? STOCK_CONFIG.ALL_LOCATIONS : liveScope.locationIds.join(', ');
       return {
         userId: liveUser.userId,
         userName: liveUser.userName,
@@ -2096,8 +2643,11 @@ function authenticateToken_(ss, token, operator, sharedSecret) {
         role: liveRole,
         department: liveUser.department || '',
         location: liveLoc,
+        locationName: resolveLocationNameById_(liveLoc, liveLocsDir),
         permission: livePerm,
         customModules: liveUser.customModules || [],
+        modulePermissions: mergedLive.modulePermissions,
+        locationPermissions: mergedLive.locationPermissions,
         activeStatus: 'Active',
       };
     }
@@ -3165,25 +3715,39 @@ function readUsers_(ss) {
   }
   return getSheetObjects_(ss, STOCK_CONFIG.SHEETS.USER_PERMISSIONS, SHEET_HEADERS['User Permissions']).map(function (o) {
     const userId = String(pickField_(o, ['User ID']) || '');
-    const email = String(pickField_(o, ['Email ID', 'Email']) || '').trim().toLowerCase();
+    const email = String(pickField_(o, ['User Email', 'Email ID', 'Email']) || '').trim().toLowerCase();
     const role = normalizeRole_(pickField_(o, ['Role']));
     const permission = normalizePermission_(pickField_(o, ['Permission']), role);
     const parsedRemarks = parseRemarksAndModules_(pickField_(o, ['Remarks']));
-    const addedDateVal = pickField_(o, ['Added Date']);
+    const addedDateVal = pickField_(o, ['Created Date', 'Added Date']);
     const modDateVal = pickField_(o, ['Modified Date']);
+    const locId = String(pickField_(o, ['Location ID', 'Location']) || '').trim();
+    const locName = String(pickField_(o, ['Location Name']) || '').trim();
+    const modulePermissions = createEmptyModulePermissions_();
+    GRANULAR_PERMISSION_FIELDS_.forEach(function (f) {
+      modulePermissions[f.key] = parseSheetBoolean_(pickField_(o, [f.header]));
+    });
+    const locationPermissions = {};
+    parseAssignedLocationTokens_(locId).forEach(function (tok) {
+      const k = isAllLocationsToken_(tok) ? '*' : tok.toLowerCase();
+      locationPermissions[k] = Object.assign({}, modulePermissions);
+    });
     return {
       userId: userId,
-      userName: String(pickField_(o, ['Employee Name', 'User Name']) || ''),
+      userName: String(pickField_(o, ['User Name', 'Employee Name']) || ''),
       email: email,
-      location: String(pickField_(o, ['Location']) || '').trim(),
+      location: locId,
+      locationName: locName,
       role: role,
       permission: permission,
       customModules: parsedRemarks.customModules,
+      modulePermissions: modulePermissions,
+      locationPermissions: locationPermissions,
       department: '',
-      activeStatus: String(pickField_(o, ['Status', 'Active Status']) || 'Active'),
+      activeStatus: String(pickField_(o, ['User Status', 'Status', 'Active Status']) || 'Active'),
       lastLoginTime: lastLoginByUserId[userId] || '',
       addedDate: addedDateVal instanceof Date ? addedDateVal.toISOString() : String(addedDateVal || ''),
-      addedBy: String(pickField_(o, ['Added By']) || ''),
+      addedBy: String(pickField_(o, ['Created By', 'Added By']) || ''),
       modifiedDate: modDateVal instanceof Date ? modDateVal.toISOString() : String(modDateVal || ''),
       modifiedBy: String(pickField_(o, ['Modified By']) || ''),
       remarks: parsedRemarks.remarks,
@@ -6390,17 +6954,40 @@ function createUser_(ss, data, actor) {
     throw new Error(AUTH_MESSAGES_.INVALID_DOMAIN);
   }
   const existing = readUsers_(ss);
-  if (existing.some(function (u) { return String(u.email || '').trim().toLowerCase() === emailLower; })) {
-    throw new Error('A user with email "' + emailLower + '" already exists.');
-  }
+  const locsDir = readLocations_(ss);
   const role = normalizeRole_(data.role || 'Viewer');
   const permission = normalizePermission_(data.permission, role);
   const status = String(data.activeStatus || data.status || 'Active').toLowerCase() === 'inactive' ? 'Inactive' : 'Active';
-  const rawLoc = String(data.location || '').trim();
-  const location = rawLoc || (role === 'Admin' && permission === 'Full Access' ? STOCK_CONFIG.ALL_LOCATIONS : '');
-  if (status === 'Active' && !location) {
+  const rawLoc = String(data.location || data.locationId || '').trim();
+  if (status === 'Active' && !rawLoc) {
     throw new Error(AUTH_MESSAGES_.LOCATION_REQUIRED);
   }
+  if (isAllLocationsToken_(rawLoc) && !(role === 'Admin' && permission === 'Full Access')) {
+    throw new Error('Only Admin users with Full Access can be assigned "All Locations".');
+  }
+  let location = rawLoc;
+  if (status === 'Active') {
+    const scope = resolveUserLocationScope_({ role: role, permission: permission, location: rawLoc }, locsDir);
+    if (!scope.hasValidLocation || scope.invalidTokens.length > 0) {
+      throw new Error(
+        scope.invalidTokens.length > 0
+          ? 'Invalid or inactive Location ID(s): ' + scope.invalidTokens.join(', ') + '. Use active Location IDs from Location Master.'
+          : AUTH_MESSAGES_.LOCATION_REQUIRED
+      );
+    }
+    location = scope.isAllLocations ? STOCK_CONFIG.ALL_LOCATIONS : scope.locationIds.join(', ');
+  }
+  const dupRow = existing.some(function (u) {
+    return String(u.email || '').trim().toLowerCase() === emailLower &&
+      String(u.location || '').trim().toLowerCase() === location.toLowerCase();
+  });
+  if (dupRow) {
+    throw new Error('A permission row for "' + emailLower + '" at location "' + location + '" already exists.');
+  }
+  const locationName = resolveLocationNameById_(location, locsDir);
+  const modulePermissions = data.modulePermissions
+    ? normalizeModulePermissions_(data.modulePermissions)
+    : createEmptyModulePermissions_();
   const customModules = Array.isArray(data.customModules) ? data.customModules : [];
   const encodedRemarks = encodeRemarksWithModules_(data.remarks || '', permission, customModules);
   const now = new Date().toISOString();
@@ -6408,20 +6995,28 @@ function createUser_(ss, data, actor) {
   const userId = nextMasterId_('USR', existing.map(function (u) { return u.userId; }), 3);
 
   const permSh = ensureUserPermissionsSheet_(ss);
-  appendRowByHeaders_(permSh, SHEET_HEADERS['User Permissions'], {
-    'User ID': userId,
-    'Employee Name': String(data.userName).trim(),
-    'Email ID': emailLower,
-    'Location': location,
-    'Role': role,
-    'Permission': permission,
-    'Status': status,
-    'Added Date': now,
-    'Added By': actorEmail,
-    'Modified Date': now,
-    'Modified By': actorEmail,
-    'Remarks': encodedRemarks,
-  });
+  appendRowByHeaders_(
+    permSh,
+    SHEET_HEADERS['User Permissions'],
+    Object.assign(
+      {
+        'User ID': userId,
+        'User Email': emailLower,
+        'User Name': String(data.userName).trim(),
+        'Role': role,
+        'Location ID': location,
+        'Location Name': locationName,
+        'User Status': status,
+        'Permission': permission,
+        'Remarks': encodedRemarks,
+        'Created By': actorEmail,
+        'Created Date': now,
+        'Modified By': actorEmail,
+        'Modified Date': now,
+      },
+      modulePermissionsToSheetFields_(modulePermissions)
+    )
+  );
 
   const legacySh = ss.getSheetByName(STOCK_CONFIG.SHEETS.USERS);
   if (legacySh) {
@@ -6437,14 +7032,21 @@ function createUser_(ss, data, actor) {
   }
 
   const parsedRem = parseRemarksAndModules_(encodedRemarks);
+  const locPermMap = {};
+  parseAssignedLocationTokens_(location).forEach(function (tok) {
+    locPermMap[isAllLocationsToken_(tok) ? '*' : tok.toLowerCase()] = Object.assign({}, modulePermissions);
+  });
   const newUser = {
     userId: userId,
     userName: String(data.userName).trim(),
     email: emailLower,
     location: location,
+    locationName: locationName,
     role: role,
     permission: permission,
     customModules: parsedRem.customModules,
+    modulePermissions: modulePermissions,
+    locationPermissions: locPermMap,
     department: data.department || '',
     activeStatus: status,
     addedDate: now,
@@ -6454,7 +7056,7 @@ function createUser_(ss, data, actor) {
     remarks: parsedRem.remarks,
     lastLoginTime: '',
   };
-  appendAudit_(ss, actor, 'CREATE_USER', 'UserPermissions', userId, 'Created user ' + newUser.userName + ' (' + role + ' / ' + permission + ' / ' + location + ')');
+  appendAudit_(ss, actor, 'CREATE_USER', 'UserPermissions', userId, 'Created user ' + newUser.userName + ' (' + role + ' / ' + location + ')');
   return newUser;
 }
 
@@ -6462,6 +7064,7 @@ function updateUser_(ss, userId, data, actor) {
   data = data || {};
   const permSh = ensureUserPermissionsSheet_(ss);
   const users = readUsers_(ss);
+  const locsDir = readLocations_(ss);
   const objs = getSheetObjects_(ss, STOCK_CONFIG.SHEETS.USER_PERMISSIONS, SHEET_HEADERS['User Permissions']);
   for (let i = 0; i < objs.length; i++) {
     if (String(pickField_(objs[i], ['User ID'])) === String(userId)) {
@@ -6477,10 +7080,6 @@ function updateUser_(ss, userId, data, actor) {
         if (!isAllowedStockEmail_(nextEmail)) {
           throw new Error(AUTH_MESSAGES_.INVALID_DOMAIN);
         }
-        const dupEmail = users.some(function (u) {
-          return String(u.userId) !== String(userId) && String(u.email || '').trim().toLowerCase() === nextEmail;
-        });
-        if (dupEmail) throw new Error('A user with email "' + nextEmail + '" already exists.');
       }
 
       const nextRole = data.role !== undefined ? normalizeRole_(data.role) : normalizeRole_(existing.role);
@@ -6489,21 +7088,50 @@ function updateUser_(ss, userId, data, actor) {
         ? (String(data.activeStatus !== undefined ? data.activeStatus : data.status).toLowerCase() === 'inactive' ? 'Inactive' : 'Active')
         : existing.activeStatus;
 
-      // Prevent deactivating or demoting the last active Admin
-      if (normalizeRole_(existing.role) === 'Admin' && (nextRole !== 'Admin' || nextStatus === 'Inactive')) {
-        const otherActiveAdmins = users.filter(function (u) {
-          return String(u.userId) !== String(userId) && normalizeRole_(u.role) === 'Admin' && String(u.activeStatus || 'Active').toLowerCase() === 'active';
-        });
-        if (!otherActiveAdmins.length) {
-          throw new Error('At least one active Admin must remain in the system.');
-        }
-      }
-
-      const nextLocation = data.location !== undefined ? String(data.location).trim() : existing.location;
-      if (nextStatus === 'Active' && !nextLocation) {
+      const rawNextLoc = data.location !== undefined || data.locationId !== undefined
+        ? String(data.location !== undefined ? data.location : data.locationId).trim()
+        : String(existing.location || '').trim();
+      if (nextStatus === 'Active' && !rawNextLoc) {
         throw new Error(AUTH_MESSAGES_.LOCATION_REQUIRED);
       }
+      if (isAllLocationsToken_(rawNextLoc) && !(nextRole === 'Admin' && nextPermission === 'Full Access')) {
+        throw new Error('Only Admin users with Full Access can be assigned "All Locations".');
+      }
+      let nextLocation = rawNextLoc;
+      if (nextStatus === 'Active') {
+        const nextScope = resolveUserLocationScope_({ role: nextRole, permission: nextPermission, location: rawNextLoc }, locsDir);
+        if (!nextScope.hasValidLocation || nextScope.invalidTokens.length > 0) {
+          throw new Error(
+            nextScope.invalidTokens.length > 0
+              ? 'Invalid or inactive Location ID(s): ' + nextScope.invalidTokens.join(', ') + '. Use active Location IDs from Location Master.'
+              : AUTH_MESSAGES_.LOCATION_REQUIRED
+          );
+        }
+        nextLocation = nextScope.isAllLocations ? STOCK_CONFIG.ALL_LOCATIONS : nextScope.locationIds.join(', ');
+      }
 
+      const dupRow = users.some(function (u) {
+        return String(u.userId) !== String(userId) &&
+          String(u.email || '').trim().toLowerCase() === nextEmail &&
+          String(u.location || '').trim().toLowerCase() === nextLocation.toLowerCase();
+      });
+      if (dupRow) {
+        throw new Error('A permission row for "' + nextEmail + '" at location "' + nextLocation + '" already exists.');
+      }
+
+      const nextModulePermissions = data.modulePermissions !== undefined
+        ? normalizeModulePermissions_(data.modulePermissions)
+        : normalizeModulePermissions_(existing.modulePermissions);
+
+      // Prevent deactivating or removing User Permissions Manage from the last active permission admin
+      const wasPermAdmin = String(existing.activeStatus || 'Active').toLowerCase() !== 'inactive' &&
+        existing.modulePermissions && existing.modulePermissions['userPermissions.manage'] === true;
+      const staysPermAdmin = nextStatus !== 'Inactive' && nextModulePermissions['userPermissions.manage'] === true;
+      if (wasPermAdmin && !staysPermAdmin && countActivePermissionAdmins_(users, [String(userId)]) === 0) {
+        throw new Error('At least one active user with User Permissions Manage enabled must remain in the system.');
+      }
+
+      const nextLocationName = resolveLocationNameById_(nextLocation, locsDir);
       const nextCustomModules = data.customModules !== undefined
         ? (Array.isArray(data.customModules) ? data.customModules : [])
         : (existing.customModules || []);
@@ -6512,17 +7140,26 @@ function updateUser_(ss, userId, data, actor) {
       const now = new Date().toISOString();
       const actorEmail = (actor && actor.email) || (actor && actor.userName) || 'Administrator';
 
-      patchRowByHeaders_(permSh, objs[i]._rowNumber, SHEET_HEADERS['User Permissions'], {
-        'Employee Name': nextName,
-        'Email ID': nextEmail,
-        'Location': nextLocation,
-        'Role': nextRole,
-        'Permission': nextPermission,
-        'Status': nextStatus,
-        'Modified Date': now,
-        'Modified By': actorEmail,
-        'Remarks': encodedRemarks,
-      });
+      patchRowByHeaders_(
+        permSh,
+        objs[i]._rowNumber,
+        SHEET_HEADERS['User Permissions'],
+        Object.assign(
+          {
+            'User Email': nextEmail,
+            'User Name': nextName,
+            'Role': nextRole,
+            'Location ID': nextLocation,
+            'Location Name': nextLocationName,
+            'User Status': nextStatus,
+            'Permission': nextPermission,
+            'Remarks': encodedRemarks,
+            'Modified By': actorEmail,
+            'Modified Date': now,
+          },
+          modulePermissionsToSheetFields_(nextModulePermissions)
+        )
+      );
 
       // Keep legacy User Access sheet aligned if row exists
       const legacySh = ss.getSheetByName(STOCK_CONFIG.SHEETS.USERS);
@@ -6541,27 +7178,26 @@ function updateUser_(ss, userId, data, actor) {
         }
       }
 
-      // Immediately revoke active sessions whenever status, role, permission, location, or email changes
-      if (
-        nextStatus === 'Inactive' ||
-        nextRole !== normalizeRole_(existing.role) ||
-        nextPermission !== normalizePermission_(existing.permission, existing.role) ||
-        nextLocation !== existing.location ||
-        nextEmail !== existing.email
-      ) {
-        revokeUserSessionsGas_(userId);
-      }
+      // Immediately revoke active sessions whenever any permission row is edited
+      revokeUserSessionsGas_(userId);
 
-      appendAudit_(ss, actor, 'UPDATE_USER', 'UserPermissions', userId, 'Updated user ' + nextName + ' (' + nextRole + ' / ' + nextPermission + ' / ' + nextLocation + ' / ' + nextStatus + ')');
+      appendAudit_(ss, actor, 'UPDATE_USER', 'UserPermissions', userId, 'Updated user ' + nextName + ' (' + nextRole + ' / ' + nextLocation + ' / ' + nextStatus + ')');
       const parsedRem = parseRemarksAndModules_(encodedRemarks);
+      const nextLocPermMap = {};
+      parseAssignedLocationTokens_(nextLocation).forEach(function (tok) {
+        nextLocPermMap[isAllLocationsToken_(tok) ? '*' : tok.toLowerCase()] = Object.assign({}, nextModulePermissions);
+      });
       return {
         userId: userId,
         userName: nextName,
         email: nextEmail,
         location: nextLocation,
+        locationName: nextLocationName,
         role: nextRole,
         permission: nextPermission,
         customModules: parsedRem.customModules,
+        modulePermissions: nextModulePermissions,
+        locationPermissions: nextLocPermMap,
         department: existing.department || '',
         activeStatus: nextStatus,
         addedDate: existing.addedDate || '',
@@ -6581,13 +7217,10 @@ function deleteUser_(ss, userId, actor, hardDelete) {
   const existing = users.find(function (u) { return String(u.userId) === String(userId); });
   if (!existing) throw new Error('User not found.');
 
-  if (normalizeRole_(existing.role) === 'Admin') {
-    const otherActiveAdmins = users.filter(function (u) {
-      return String(u.userId) !== String(userId) && normalizeRole_(u.role) === 'Admin' && String(u.activeStatus || 'Active').toLowerCase() === 'active';
-    });
-    if (!otherActiveAdmins.length) {
-      throw new Error('At least one active Admin must remain in the system.');
-    }
+  const wasPermAdmin = String(existing.activeStatus || 'Active').toLowerCase() !== 'inactive' &&
+    existing.modulePermissions && existing.modulePermissions['userPermissions.manage'] === true;
+  if (wasPermAdmin && countActivePermissionAdmins_(users, [String(userId)]) === 0) {
+    throw new Error('At least one active user with User Permissions Manage enabled must remain in the system.');
   }
 
   // Always revoke active sessions immediately
@@ -6606,7 +7239,7 @@ function deleteUser_(ss, userId, actor, hardDelete) {
       }
       const nextRemarks = ((existing.remarks || '') + ' [Deactivated/deleted by ' + actorEmail + ' on ' + now.slice(0, 10) + ']').trim();
       patchRowByHeaders_(permSh, objs[i]._rowNumber, SHEET_HEADERS['User Permissions'], {
-        'Status': 'Inactive',
+        'User Status': 'Inactive',
         'Modified Date': now,
         'Modified By': actorEmail,
         'Remarks': encodeRemarksWithModules_(nextRemarks, existing.permission, existing.customModules),

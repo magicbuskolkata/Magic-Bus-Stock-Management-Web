@@ -88,7 +88,7 @@ import {
   formatOtherProjectsSummary,
   getEffectiveIssueDate,
 } from '../utils/issueVariantAvailability';
-import { isAdminRole, normalizeUserRole } from '../utils/userPermissions';
+import { hasGranularPermission, isAdminRole, normalizeUserRole } from '../utils/userPermissions';
 import { ProjectTransferPanel } from './ProjectTransferPanel';
 import { QuickAddEmployeeModal, type EmployeeSyncMeta } from './QuickAddEmployeeModal';
 import { RequisitionFormModal } from './RequisitionFormModal';
@@ -143,6 +143,7 @@ interface OutwardStockViewProps {
   db: StockDatabase;
   userRole: UserRole;
   currentUser?: OperatorIdentity;
+  authorizedLocationIds?: string[];
   onRefresh: () => Promise<void>;
   onNotify: (type: 'success' | 'error', msg: string) => void;
   initialSection?: 'regular' | 'transfer';
@@ -169,6 +170,7 @@ export function OutwardStockView({
   db,
   userRole,
   currentUser,
+  authorizedLocationIds,
   onRefresh,
   onNotify,
   initialSection,
@@ -176,15 +178,31 @@ export function OutwardStockView({
   onClearInitialFocus,
 }: OutwardStockViewProps) {
   const canonicalRole = normalizeUserRole(userRole);
-  const canCreate =
+  const legacyCanCreate =
     canonicalRole === 'Admin' ||
     canonicalRole === 'Store Manager' ||
     canonicalRole === 'Store Officer';
-  const isAdmin = isAdminRole(userRole);
+  const legacyIsAdmin = isAdminRole(userRole);
+  const canViewOutwards = currentUser ? hasGranularPermission(currentUser, 'outwards.view') : true;
+  const canAddOutwards = currentUser ? hasGranularPermission(currentUser, 'outwards.add') : legacyCanCreate;
+  const canEditOutwards = currentUser ? hasGranularPermission(currentUser, 'outwards.edit') : legacyCanCreate;
+  const canDeleteOutwards = currentUser ? hasGranularPermission(currentUser, 'outwards.delete') : legacyIsAdmin;
+  const canAccessTransfers = currentUser
+    ? hasGranularPermission(currentUser, 'transfers.view') ||
+      hasGranularPermission(currentUser, 'transfers.add') ||
+      hasGranularPermission(currentUser, 'transfers.edit') ||
+      hasGranularPermission(currentUser, 'transfers.delete')
+    : true;
+  const canAccessRegular = canViewOutwards || canAddOutwards || canEditOutwards || canDeleteOutwards;
+  const canCreate = canAddOutwards;
+  const isAdmin = currentUser ? canEditOutwards && canDeleteOutwards : legacyIsAdmin;
 
-  const [activeSection, setActiveSection] = useState<'regular' | 'transfer'>(
-    initialSection || 'regular',
-  );
+  const [activeSection, setActiveSection] = useState<'regular' | 'transfer'>(() => {
+    if (initialSection === 'transfer' && canAccessTransfers) return 'transfer';
+    if (initialSection === 'regular' && canAccessRegular) return 'regular';
+    if (canAccessRegular) return 'regular';
+    return 'transfer';
+  });
   const [transferFocusQuery, setTransferFocusQuery] = useState(
     initialSection === 'transfer' && initialFocusQuery ? initialFocusQuery : '',
   );
@@ -480,17 +498,39 @@ export function OutwardStockView({
     [db.outwardsStock, locationIndex],
   );
 
+  const authorizedLocationIdSet = useMemo(() => {
+    if (!authorizedLocationIds) return null;
+    return new Set(authorizedLocationIds.map((id) => String(id).trim().toLowerCase()).filter(Boolean));
+  }, [authorizedLocationIds]);
+
+  const authorizedLocationsList = useMemo(() => {
+    const all = db.locations || [];
+    if (!authorizedLocationIdSet) return all;
+    return all.filter((l) => authorizedLocationIdSet.has(String(l.locationId || '').trim().toLowerCase()));
+  }, [db.locations, authorizedLocationIdSet]);
+
   const activeLocationOptions = useMemo(
     () =>
-      (db.locations || [])
+      authorizedLocationsList
         .filter((l) => l.activeStatus === 'Active')
         .map((l) => ({
           value: l.locationId,
           label: formatLocationLabel(l),
           sublabel: [l.locationType, l.city, l.state].filter(Boolean).join(' · '),
         })),
-    [db.locations],
+    [authorizedLocationsList],
   );
+
+  useEffect(() => {
+    if (activeLocationOptions.length === 1 && !locationId) {
+      setLocationId(activeLocationOptions[0].value);
+    } else if (
+      locationId &&
+      !activeLocationOptions.some((opt) => opt.value === locationId)
+    ) {
+      setLocationId(activeLocationOptions.length === 1 ? activeLocationOptions[0].value : '');
+    }
+  }, [activeLocationOptions, locationId]);
 
   const openDraftRequisitionForm = () => {
     const selectedProject = projectMap.get(projectId);
@@ -2063,53 +2103,57 @@ export function OutwardStockView({
           aria-label="Outward stock operation mode"
           className="grid w-full grid-cols-1 gap-1.5 rounded-xl border border-slate-200 bg-slate-100/90 p-1 sm:inline-grid sm:w-auto sm:grid-cols-2 sm:self-start"
         >
-          <button
-            type="button"
-            role="tab"
-            aria-selected={activeSection === 'regular'}
-            onClick={() => setActiveSection('regular')}
-            className={`inline-flex h-9 items-center justify-center gap-2 rounded-lg px-4 text-xs font-semibold transition-colors whitespace-nowrap ${
-              activeSection === 'regular'
-                ? 'bg-[#0B2E59] text-white shadow-sm'
-                : 'text-slate-700 hover:bg-white/70 hover:text-slate-900'
-            }`}
-          >
-            <Send
-              className={`h-3.5 w-3.5 ${
-                activeSection === 'regular' ? 'text-[#F5B800]' : 'text-slate-500'
+          {canAccessRegular && (
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeSection === 'regular'}
+              onClick={() => setActiveSection('regular')}
+              className={`inline-flex h-9 items-center justify-center gap-2 rounded-lg px-4 text-xs font-semibold transition-colors whitespace-nowrap ${
+                activeSection === 'regular'
+                  ? 'bg-[#0B2E59] text-white shadow-sm'
+                  : 'text-slate-700 hover:bg-white/70 hover:text-slate-900'
               }`}
-            />
-            <span>Regular Material Issue</span>
-          </button>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={activeSection === 'transfer'}
-            onClick={() => setActiveSection('transfer')}
-            className={`inline-flex h-9 items-center justify-center gap-2 rounded-lg px-4 text-xs font-semibold transition-colors whitespace-nowrap ${
-              activeSection === 'transfer'
-                ? 'bg-[#0B2E59] text-white shadow-sm'
-                : 'text-slate-700 hover:bg-white/70 hover:text-slate-900'
-            }`}
-          >
-            <ArrowLeftRight
-              className={`h-3.5 w-3.5 ${
-                activeSection === 'transfer' ? 'text-[#F5B800]' : 'text-slate-500'
-              }`}
-            />
-            <span>Project Stock Transfer</span>
-            {activeTransferCount > 0 && (
-              <span
-                className={`rounded px-1.5 py-0.5 text-[10px] font-bold tabular-nums ${
-                  activeSection === 'transfer'
-                    ? 'bg-[#F5B800] text-[#0B2E59]'
-                    : 'bg-[#E8F1FC] text-[#0B2E59]'
+            >
+              <Send
+                className={`h-3.5 w-3.5 ${
+                  activeSection === 'regular' ? 'text-[#F5B800]' : 'text-slate-500'
                 }`}
-              >
-                {activeTransferCount}
-              </span>
-            )}
-          </button>
+              />
+              <span>Regular Material Issue</span>
+            </button>
+          )}
+          {canAccessTransfers && (
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeSection === 'transfer'}
+              onClick={() => setActiveSection('transfer')}
+              className={`inline-flex h-9 items-center justify-center gap-2 rounded-lg px-4 text-xs font-semibold transition-colors whitespace-nowrap ${
+                activeSection === 'transfer'
+                  ? 'bg-[#0B2E59] text-white shadow-sm'
+                  : 'text-slate-700 hover:bg-white/70 hover:text-slate-900'
+              }`}
+            >
+              <ArrowLeftRight
+                className={`h-3.5 w-3.5 ${
+                  activeSection === 'transfer' ? 'text-[#F5B800]' : 'text-slate-500'
+                }`}
+              />
+              <span>Project Stock Transfer</span>
+              {activeTransferCount > 0 && (
+                <span
+                  className={`rounded px-1.5 py-0.5 text-[10px] font-bold tabular-nums ${
+                    activeSection === 'transfer'
+                      ? 'bg-[#F5B800] text-[#0B2E59]'
+                      : 'bg-[#E8F1FC] text-[#0B2E59]'
+                  }`}
+                >
+                  {activeTransferCount}
+                </span>
+              )}
+            </button>
+          )}
         </div>
 
         {activeSection === 'regular' && (
@@ -2207,6 +2251,7 @@ export function OutwardStockView({
           db={db}
           userRole={userRole}
           currentUser={currentUser}
+          authorizedLocationIds={authorizedLocationIds}
           onRefresh={onRefresh}
           onNotify={onNotify}
           initialSearch={transferFocusQuery}
@@ -2579,6 +2624,7 @@ export function OutwardStockView({
             );
           })}
         </section>
+      )}
       )}
 
       {/* Manual Outward Entry */}
@@ -3509,6 +3555,14 @@ export function OutwardStockView({
       )}
 
       {/* Outward Stock & Requisition Queue Table */}
+      {!canViewOutwards ? (
+        <section className="rounded-2xl border border-amber-200 bg-amber-50 px-5 py-4 text-xs text-amber-900">
+          <p className="font-bold">Material Issue Register Hidden (Add-Only Mode)</p>
+          <p className="mt-1 text-amber-800">
+            You do not have <span className="font-semibold">Outward Stock View</span> permission. Existing material issues are hidden, but you can submit new issues above if enabled.
+          </p>
+        </section>
+      ) : (
       <section className="rounded-2xl border border-slate-200/90 bg-white p-5 space-y-4">
         {missingLocationCount > 0 && (
           <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-300 bg-amber-50 px-4 py-2.5 text-xs text-amber-900">
@@ -3572,7 +3626,7 @@ export function OutwardStockView({
               options={[
                 { value: '', label: 'All Locations' },
                 { value: UNSPECIFIED_LOCATION_FILTER, label: UNSPECIFIED_LOCATION_LABEL },
-                ...(db.locations || []).map((l) => ({
+                ...authorizedLocationsList.map((l) => ({
                   value: l.locationId,
                   label: l.locationName,
                   keywords: `${l.locationId} ${l.locationCode || ''} ${l.locationName}`,
@@ -4033,9 +4087,9 @@ export function OutwardStockView({
                           <Printer className="h-3 w-3" />
                           Form
                         </button>
-                        {canCreate && (
+                        {(canCreate || canEditOutwards || canDeleteOutwards) && (
                           <>
-                            {isOpenIssue && uncoveredRowShortage > 1e-6 && (
+                            {canAddOutwards && isOpenIssue && uncoveredRowShortage > 1e-6 && (
                               <button
                                 type="button"
                                 onClick={() =>
@@ -4048,7 +4102,8 @@ export function OutwardStockView({
                                 Select Stock from Other Projects
                               </button>
                             )}
-                            {row.dispatchStatus === 'Draft' &&
+                            {canAddOutwards &&
+                              row.dispatchStatus === 'Draft' &&
                               row.approvalStatus !== 'Rejected' && (
                                 <button
                                   type="button"
@@ -4066,16 +4121,19 @@ export function OutwardStockView({
                                   Post / Preview
                                 </button>
                               )}
-                            <button
-                              type="button"
-                              onClick={() => openEditModal(row)}
-                              aria-label={`Edit ${row.issueNumber}`}
-                              className="inline-flex items-center gap-1 rounded border border-slate-300 px-2 py-1 text-[11px] text-slate-700 hover:bg-slate-100"
-                            >
-                              <Edit3 className="h-3 w-3" />
-                              Edit
-                            </button>
-                            {row.dispatchStatus !== 'Cancelled' &&
+                            {canEditOutwards && (
+                              <button
+                                type="button"
+                                onClick={() => openEditModal(row)}
+                                aria-label={`Edit ${row.issueNumber}`}
+                                className="inline-flex items-center gap-1 rounded border border-slate-300 px-2 py-1 text-[11px] text-slate-700 hover:bg-slate-100"
+                              >
+                                <Edit3 className="h-3 w-3" />
+                                Edit
+                              </button>
+                            )}
+                            {canDeleteOutwards &&
+                              row.dispatchStatus !== 'Cancelled' &&
                               (row.dispatchStatus === 'Draft' || isAdmin) && (
                                 <button
                                   type="button"

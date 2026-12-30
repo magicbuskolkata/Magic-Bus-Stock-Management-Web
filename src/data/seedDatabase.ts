@@ -1,4 +1,5 @@
 import type { StockDatabase } from '../types/inventory';
+import { createFullModulePermissions } from '../utils/userPermissions.ts';
 
 /**
  * Public client-safe defaults for Magic Bus Stock Management System.
@@ -14,6 +15,7 @@ export const STOCK_APPS_SCRIPT_URL = '';
  * Only standard units of measurement and initial administrator access are included.
  */
 export function createSeedDatabase(): StockDatabase {
+  const adminPerms = createFullModulePermissions();
   return {
     units: [
       { unitCode: 'Nos', unitName: 'Numbers', description: 'Individual countable units', activeStatus: 'Active' },
@@ -45,7 +47,10 @@ export function createSeedDatabase(): StockDatabase {
         role: 'Admin',
         department: 'Operations & Inventory',
         location: 'All Locations',
+        locationName: 'All Locations',
         permission: 'Full Access',
+        modulePermissions: adminPerms,
+        locationPermissions: { '*': { ...adminPerms } },
         activeStatus: 'Active',
         lastLoginTime: '',
         addedDate: '',

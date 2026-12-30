@@ -484,6 +484,8 @@ export function mapRestCallToGasAction(
       action: 'getReports',
       payload: {
         reportType: searchParams.get('reportType') || 'category-stock',
+        export: searchParams.get('export') === '1' || searchParams.get('export') === 'true',
+        format: searchParams.get('format') || '',
         filter: {
           projectId: searchParams.get('projectId') || '',
           locationId: searchParams.get('locationId') || '',
@@ -516,6 +518,9 @@ export function mapRestCallToGasAction(
   }
 
   // Users, Settings, Backups
+  if (cleanPath === '/api/users/migrate-permissions' && upper === 'POST') {
+    return { action: 'migrateUserPermissions', payload: {} };
+  }
   if (cleanPath === '/api/users' && upper === 'GET') {
     return { action: 'getUsers', payload: {} };
   }

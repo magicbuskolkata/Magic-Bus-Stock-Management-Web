@@ -21,6 +21,91 @@ export type PermissionModuleKey =
   | 'audit'
   | 'backups';
 
+export type GranularPermissionAction = 'view' | 'add' | 'edit' | 'delete' | 'export' | 'manage';
+export type GranularPermissionGroupKey =
+  | 'dashboard'
+  | 'masters'
+  | 'transactions'
+  | 'reports'
+  | 'admin';
+
+export type GranularPermissionKey =
+  | 'dashboard.view'
+  | 'items.view'
+  | 'items.add'
+  | 'items.edit'
+  | 'items.delete'
+  | 'variants.view'
+  | 'variants.add'
+  | 'variants.edit'
+  | 'variants.delete'
+  | 'categories.view'
+  | 'categories.add'
+  | 'categories.edit'
+  | 'categories.delete'
+  | 'projects.view'
+  | 'projects.add'
+  | 'projects.edit'
+  | 'projects.delete'
+  | 'locations.view'
+  | 'locations.add'
+  | 'locations.edit'
+  | 'locations.delete'
+  | 'units.view'
+  | 'units.add'
+  | 'units.edit'
+  | 'units.delete'
+  | 'employees.view'
+  | 'employees.add'
+  | 'employees.edit'
+  | 'employees.delete'
+  | 'opening.view'
+  | 'opening.add'
+  | 'opening.edit'
+  | 'opening.delete'
+  | 'inwards.view'
+  | 'inwards.add'
+  | 'inwards.edit'
+  | 'inwards.delete'
+  | 'outwards.view'
+  | 'outwards.add'
+  | 'outwards.edit'
+  | 'outwards.delete'
+  | 'transfers.view'
+  | 'transfers.add'
+  | 'transfers.edit'
+  | 'transfers.delete'
+  | 'documents.view'
+  | 'documents.add'
+  | 'documents.edit'
+  | 'documents.delete'
+  | 'stockSummary.view'
+  | 'stockRegister.view'
+  | 'reports.view'
+  | 'reports.export'
+  | 'transactionHistory.view'
+  | 'lowStockReport.view'
+  | 'zeroStockReport.view'
+  | 'projectWiseReport.view'
+  | 'itemWiseReport.view'
+  | 'locationWiseReport.view'
+  | 'userPermissions.manage'
+  | 'audit.view'
+  | 'settings.manage'
+  | 'backups.manage';
+
+export type GranularPermissionRecord = Partial<Record<GranularPermissionKey, boolean>>;
+export type LocationPermissionMap = Record<string, GranularPermissionRecord>;
+
+export interface UserPermissionsMigrationLog {
+  migratedAt: string;
+  addedColumns: string[];
+  preservedRows: number;
+  defaultedFalseCells: number;
+  alreadyUpToDate: boolean;
+  notes: string[];
+}
+
 export type InwardPostingStatus = 'Draft' | 'Confirmed' | 'Cancelled';
 export type ApprovalStatus = 'Pending' | 'Approved' | 'Rejected';
 export type DispatchStatus = 'Draft' | 'Dispatched' | 'Cancelled';
@@ -343,8 +428,11 @@ export interface OperatorIdentity {
   role: UserRole;
   department?: string;
   location?: string;
+  locationName?: string;
   permission?: UserPermissionLevel;
   customModules?: PermissionModuleKey[];
+  modulePermissions?: GranularPermissionRecord;
+  locationPermissions?: LocationPermissionMap;
 }
 
 export interface UserAccount {
@@ -354,8 +442,11 @@ export interface UserAccount {
   role: UserRole;
   department: string;
   location?: string;
+  locationName?: string;
   permission?: UserPermissionLevel;
   customModules?: PermissionModuleKey[];
+  modulePermissions?: GranularPermissionRecord;
+  locationPermissions?: LocationPermissionMap;
   activeStatus: ActiveStatus;
   lastLoginTime?: string;
   addedDate?: string;

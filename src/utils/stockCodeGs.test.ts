@@ -591,40 +591,60 @@ test('Stock_Code.gs User Permissions covers duplicate prevention, LBAC, RBAC, so
   const delLoc = env.callPost({ action: 'createLocation', token: adminToken, data: { locationName: 'Delhi Store', locationCode: 'DEL' } });
   assert.equal(kolLoc.ok, true);
   assert.equal(delLoc.ok, true);
+  const kolLocId = (kolLoc.data as { locationId: string }).locationId;
+  const delLocId = (delLoc.data as { locationId: string }).locationId;
 
   // Admin rejects external email on createUser
   const badEmailCreate = env.callPost({
     action: 'createUser',
     token: adminToken,
-    data: { userName: 'External', email: 'ext@gmail.com', location: 'Kolkata Hub', role: 'Store Officer', permission: 'Full Access' },
+    data: { userName: 'External', email: 'ext@gmail.com', location: kolLocId, role: 'Store Officer', permission: 'Full Access' },
   });
   assert.equal(badEmailCreate.ok, false);
   assert.equal(badEmailCreate.error, 'Please use your official @magicbusindia.org email ID.');
 
-  // Admin creates Store Officer for Kolkata Hub
+  // Admin rejects Location Name instead of Location ID on createUser
+  const locNameCreate = env.callPost({
+    action: 'createUser',
+    token: adminToken,
+    data: { userName: 'BadLoc', email: 'badloc@magicbusindia.org', location: 'Kolkata Hub', role: 'Store Officer', permission: 'Full Access' },
+  });
+  assert.equal(locNameCreate.ok, false);
+  assert.match(String(locNameCreate.error), /Invalid or inactive Location ID/i);
+
+  // Admin rejects blank Location even for Admin role (never auto-grants All Locations)
+  const blankAdminCreate = env.callPost({
+    action: 'createUser',
+    token: adminToken,
+    data: { userName: 'BlankAdmin', email: 'blankadmin@magicbusindia.org', location: '', role: 'Admin', permission: 'Full Access' },
+  });
+  assert.equal(blankAdminCreate.ok, false);
+  assert.match(String(blankAdminCreate.error), /Location/i);
+
+  // Admin creates Store Officer for Kolkata Hub using Location ID
   const createdOfficer = env.callPost({
     action: 'createUser',
     token: adminToken,
     data: {
       userName: 'Riya Das',
       email: 'Riya.Das@MAGICBUSINDIA.ORG',
-      location: 'Kolkata Hub',
+      location: kolLocId,
       role: 'Store Officer',
       permission: 'Full Access',
       remarks: 'Assigned Kolkata store',
     },
   });
-  assert.equal(createdOfficer.ok, true);
+  assert.equal(createdOfficer.ok, true, String(createdOfficer.error || ''));
   const officerUser = createdOfficer.data as { userId: string; email: string; location: string; role: string };
   assert.equal(officerUser.email, 'riya.das@magicbusindia.org');
-  assert.equal(officerUser.location, 'Kolkata Hub');
+  assert.equal(officerUser.location, kolLocId);
   assert.equal(officerUser.role, 'Store Officer');
 
   // Duplicate email rejected
   const dupCreate = env.callPost({
     action: 'createUser',
     token: adminToken,
-    data: { userName: 'Duplicate', email: 'riya.das@magicbusindia.org', location: 'Delhi Store', role: 'Store Officer', permission: 'Full Access' },
+    data: { userName: 'Duplicate', email: 'riya.das@magicbusindia.org', location: delLocId, role: 'Store Officer', permission: 'Full Access' },
   });
   assert.equal(dupCreate.ok, false);
 
@@ -637,16 +657,32 @@ test('Stock_Code.gs User Permissions covers duplicate prevention, LBAC, RBAC, so
     env.callPost({
       action: 'createUser',
       token: officerToken,
-      data: { userName: 'Bypass', email: 'bypass@magicbusindia.org', location: 'Kolkata Hub', role: 'Admin', permission: 'Full Access' },
+      data: { userName: 'Bypass', email: 'bypass@magicbusindia.org', location: kolLocId, role: 'Admin', permission: 'Full Access' },
     }).ok,
     false,
   );
 
-  // LBAC: Store Officer assigned to Kolkata Hub CANNOT query or write Delhi Store stock
-  const deniedRead = env.callGet({ action: 'getStockSummary', token: officerToken, locationId: 'Delhi Store' });
+  // LBAC: Store Officer assigned to kolLocId CANNOT query or write delLocId stock (or pass Location Name)
+  const deniedRead = env.callGet({ action: 'getStockSummary', token: officerToken, locationId: delLocId });
   assert.equal(deniedRead.ok, false);
-  const allowedRead = env.callGet({ action: 'getStockSummary', token: officerToken, locationId: 'Kolkata Hub' });
+  const deniedNameRead = env.callGet({ action: 'getStockSummary', token: officerToken, locationId: 'Kolkata Hub' });
+  assert.equal(deniedNameRead.ok, false);
+  const allowedRead = env.callGet({ action: 'getStockSummary', token: officerToken, locationId: kolLocId });
   assert.equal(allowedRead.ok, true);
+
+  // Multi-row active User Permissions aggregation grants both assigned Location IDs
+  const mumLoc = env.callPost({ action: 'createLocation', token: adminToken, data: { locationName: 'Mumbai Hub', locationCode: 'MUM' } });
+  assert.equal(mumLoc.ok, true);
+  const mumLocId = (mumLoc.data as { locationId: string }).locationId;
+  const nowTs = '2026-04-01 10:00:00 IST';
+  env.sheets.get('User Permissions')!.appendRow(['USR-MULTI-1', 'Multi Loc User', 'multi@magicbusindia.org', kolLocId, 'Store Officer', 'Full Access', 'Active', nowTs, 'admin@magicbusindia.org', nowTs, 'admin@magicbusindia.org', 'Row 1']);
+  env.sheets.get('User Permissions')!.appendRow(['USR-MULTI-2', 'Multi Loc User', 'multi@magicbusindia.org', delLocId, 'Store Officer', 'Full Access', 'Active', nowTs, 'admin@magicbusindia.org', nowTs, 'admin@magicbusindia.org', 'Row 2']);
+  const multiLogin = loginDirect(env, 'multi@magicbusindia.org');
+  assert.equal(multiLogin.ok, true, String(multiLogin.error || ''));
+  const multiToken = (multiLogin.session as { token: string }).token;
+  assert.equal(env.callGet({ action: 'getStockSummary', token: multiToken, locationId: kolLocId }).ok, true);
+  assert.equal(env.callGet({ action: 'getStockSummary', token: multiToken, locationId: delLocId }).ok, true);
+  assert.equal(env.callGet({ action: 'getStockSummary', token: multiToken, locationId: mumLocId }).ok, false);
 
   // Create item & project as admin, then test Opening Stock write restriction for Kolkata officer
   const proj = env.callPost({ action: 'createProject', token: adminToken, data: { projectId: 'PRJ-LBAC', projectName: 'LBAC Test' } });
@@ -665,7 +701,7 @@ test('Stock_Code.gs User Permissions covers duplicate prevention, LBAC, RBAC, so
     data: {
       openingDate: '2026-04-01',
       projectId: 'PRJ-LBAC',
-      locationId: (delLoc.data as { locationId: string }).locationId,
+      locationId: delLocId,
       lines: [{ itemId: (item.data as { itemId: string }).itemId, itemQuantity: 5 }],
     },
   });
@@ -676,9 +712,9 @@ test('Stock_Code.gs User Permissions covers duplicate prevention, LBAC, RBAC, so
     action: 'updateUser',
     token: adminToken,
     userId: officerUser.userId,
-    data: { location: 'Delhi Store', role: 'Store Manager', permission: 'Full Access' },
+    data: { location: delLocId, role: 'Store Manager', permission: 'Full Access' },
   });
-  assert.equal(editRes.ok, true);
+  assert.equal(editRes.ok, true, String(editRes.error || ''));
   const afterEditCheck = env.callGet({ action: 'me', token: officerToken });
   assert.equal(afterEditCheck.ok, false);
   assert.match(String(afterEditCheck.error), /revoked|sign in/i);
@@ -990,16 +1026,22 @@ test('Stock_Code.gs login+bootstrap prefetch, DB binding cache, bootstrap cache 
   });
   assert.equal(openDel.ok, true, String(openDel.error || ''));
 
+  // Assign Store Manager to the created Kolkata Hub Location ID
+  const kolLocId = (kolLoc.data as { locationId: string }).locationId;
+  const mgrRowIdx = env.sheets.get('User Permissions')!.rows.findIndex((r) => r[2] === 'manager@magicbusindia.org');
+  env.sheets.get('User Permissions')!.rows[mgrRowIdx][3] = kolLocId;
+
   // Subsequent request reuses cached DB binding with ZERO Drive calls
   env.resetDriveCallCount();
   const mgrLogin = env.callPost({ action: 'login', email: 'manager@magicbusindia.org', includeBootstrap: true });
-  assert.equal(mgrLogin.ok, true);
+  assert.equal(mgrLogin.ok, true, String(mgrLogin.error || ''));
   assert.equal(env.getDriveCallCount(), 0);
 
   // Prefetched bootstrap for Kolkata Hub Store Manager MUST exclude Delhi Store rows (LBAC)
   const mgrBoot = mgrLogin.bootstrap as { openingStock: Array<{ locationName?: string; locationId?: string }> };
   assert.ok(Array.isArray(mgrBoot.openingStock));
   assert.equal(mgrBoot.openingStock.length, 1);
+  assert.equal(mgrBoot.openingStock[0].locationId, kolLocId);
   assert.equal(mgrBoot.openingStock[0].locationName, 'Kolkata Hub');
 
   // BOOTSTRAP_CACHE_V1 populated, reused on read, and invalidated immediately after a write
@@ -1075,7 +1117,7 @@ test('Stock_Code.gs allows direct Material Issue and Stock Transfer posting for 
     data: {
       userName: 'Riya Officer',
       email: 'riya.officer@magicbusindia.org',
-      location: 'Kolkata Hub',
+      location: locId,
       role: 'Store Officer',
       permission: 'Full Access',
       activeStatus: 'Active',

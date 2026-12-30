@@ -3,6 +3,9 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { NextFunction, Request, Response } from 'express';
 import type {
+  GranularPermissionKey,
+  GranularPermissionRecord,
+  LocationPermissionMap,
   PermissionModuleKey,
   StockDatabase,
   UserAccount,
@@ -10,14 +13,16 @@ import type {
   UserRole,
 } from '../src/types/inventory';
 import {
-  ALL_LOCATIONS_VALUE,
   AUTH_ERROR_MESSAGES,
   ALLOWED_EMAIL_DOMAIN,
   canUserAccessModule,
   canUserManageUsers,
+  hasAnyGranularPermission,
+  hasGranularPermission,
   isGlobalLocationAccess,
   isOfficialMagicBusEmail,
   isReadOnlyUser,
+  mergeActiveUserPermissions,
   normalizePermissionLevel,
   normalizeUserRole,
 } from '../src/utils/userPermissions.ts';
@@ -71,8 +76,11 @@ export interface SessionInfo {
   role: UserRole;
   department: string;
   location: string;
+  locationName?: string;
   permission: UserPermissionLevel;
   customModules: PermissionModuleKey[];
+  modulePermissions: GranularPermissionRecord;
+  locationPermissions: LocationPermissionMap;
   expiresAt: number;
 }
 
@@ -484,14 +492,8 @@ export function sanitizeUserForClient(
   const hasEnvAdminPass = Boolean(
     getEnvAdminPasscode() && normalizeUserRole(user.role) === 'Admin' && user.userId === 'USR-001',
   );
-  const canonicalRole = normalizeUserRole(user.role);
   const permission = normalizePermissionLevel(user.permission, user.role);
-  const location =
-    user.location && String(user.location).trim()
-      ? String(user.location).trim()
-      : canonicalRole === 'Admin' && permission === 'Full Access'
-        ? ALL_LOCATIONS_VALUE
-        : '';
+  const location = String(user.location || '').trim();
   const clean: UserAccount = {
     userId: user.userId,
     userName: user.userName,
@@ -499,8 +501,11 @@ export function sanitizeUserForClient(
     role: user.role,
     department: user.department || '',
     location,
+    locationName: user.locationName || '',
     permission,
     customModules: Array.isArray(user.customModules) ? user.customModules : [],
+    modulePermissions: user.modulePermissions ? { ...user.modulePermissions } : undefined,
+    locationPermissions: user.locationPermissions ? { ...user.locationPermissions } : undefined,
     activeStatus: user.activeStatus || 'Active',
     lastLoginTime: user.lastLoginTime || '',
     addedDate: user.addedDate || '',
@@ -597,13 +602,8 @@ export function authenticateSessionRequest(
 
   const role: UserRole = VALID_ROLES.has(liveUser.role) ? liveUser.role : 'Viewer';
   const permission = normalizePermissionLevel(liveUser.permission, role);
-  const canonicalRole = normalizeUserRole(role);
-  const location =
-    liveUser.location && String(liveUser.location).trim()
-      ? String(liveUser.location).trim()
-      : canonicalRole === 'Admin' && permission === 'Full Access'
-        ? ALL_LOCATIONS_VALUE
-        : '';
+  const merged = mergeActiveUserPermissions(db.users || [], liveUser.email);
+  const location = merged.combinedLocation;
 
   const sessionUser: SessionInfo = {
     tokenHash: record.tokenHash,
@@ -613,8 +613,11 @@ export function authenticateSessionRequest(
     role,
     department: liveUser.department || '',
     location,
+    locationName: liveUser.locationName || '',
     permission,
     customModules: Array.isArray(liveUser.customModules) ? liveUser.customModules : [],
+    modulePermissions: merged.modulePermissions,
+    locationPermissions: merged.locationPermissions,
     expiresAt: record.expiresAt,
   };
   req.sessionUser = sessionUser;
@@ -704,4 +707,39 @@ export function isSessionGlobalLocation(user?: SessionInfo): boolean {
   if (!user) return false;
   return isGlobalLocationAccess(user);
 }
+
+export function requireGranularPermission(permKey: GranularPermissionKey) {
+  return (req: AuthedRequest, res: Response, next: NextFunction) => {
+    if (!req.sessionUser) {
+      res.status(401).json({ error: STOCK_AUTH_REQUIRED_MESSAGE, code: 'AUTH_REQUIRED' });
+      return;
+    }
+    if (!hasGranularPermission(req.sessionUser, permKey)) {
+      res.status(403).json({
+        error: `Access denied. Missing required permission: ${permKey}.`,
+        code: 'FORBIDDEN',
+      });
+      return;
+    }
+    next();
+  };
+}
+
+export function requireAnyGranularPermission(permKeys: GranularPermissionKey[]) {
+  return (req: AuthedRequest, res: Response, next: NextFunction) => {
+    if (!req.sessionUser) {
+      res.status(401).json({ error: STOCK_AUTH_REQUIRED_MESSAGE, code: 'AUTH_REQUIRED' });
+      return;
+    }
+    if (!hasAnyGranularPermission(req.sessionUser, permKeys)) {
+      res.status(403).json({
+        error: `Access denied. Missing required permission (${permKeys.join(' or ')}).`,
+        code: 'FORBIDDEN',
+      });
+      return;
+    }
+    next();
+  };
+}
+
 

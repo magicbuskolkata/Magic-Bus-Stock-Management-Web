@@ -8,8 +8,9 @@ import {
   Printer,
   Search,
 } from 'lucide-react';
-import type { InterProjectTransferEntry, StockDatabase } from '../types/inventory';
+import type { InterProjectTransferEntry, OperatorIdentity, StockDatabase } from '../types/inventory';
 import { calculateConsolidatedStockSummary } from '../utils/interProjectTransfer';
+import { canUserAccessReportType, hasGranularPermission } from '../utils/userPermissions';
 import {
   RECONCILIATION_REPORT_KEYS,
   REPORT_LIST,
@@ -44,6 +45,7 @@ import {
 
 interface ReportsViewProps {
   db: StockDatabase;
+  currentUser?: OperatorIdentity;
   initialReportKey?: ReportKey;
   fixedReportKey?: ReportKey;
   onClearInitialReportKey?: () => void;
@@ -57,16 +59,33 @@ function formatNumberCell(value: number): string {
 
 export function ReportsView({
   db,
+  currentUser,
   initialReportKey,
   fixedReportKey,
   onClearInitialReportKey,
   onOpenTransferTab,
   onOpenOutwardIssue,
 }: ReportsViewProps) {
+  const allowedReportList = useMemo(() => {
+    if (!currentUser) return REPORT_LIST;
+    return REPORT_LIST.filter((r) => canUserAccessReportType(currentUser, r.key));
+  }, [currentUser]);
+  const canExportReports = !currentUser || hasGranularPermission(currentUser, 'reports.export');
+  const canViewCurrentFixed =
+    !fixedReportKey || !currentUser || canUserAccessReportType(currentUser, fixedReportKey);
+
   const [reportKey, setReportKey] = useState<ReportKey>(
-    fixedReportKey || initialReportKey || 'category-stock',
+    fixedReportKey || initialReportKey || allowedReportList[0]?.key || 'category-stock',
   );
   const activeReportKey: ReportKey = fixedReportKey || reportKey;
+
+  useEffect(() => {
+    if (fixedReportKey) return;
+    if (allowedReportList.length === 0) return;
+    if (!allowedReportList.some((r) => r.key === reportKey)) {
+      setReportKey(allowedReportList[0].key);
+    }
+  }, [allowedReportList, fixedReportKey, reportKey]);
   const [financialYear, setFinancialYear] = useState('');
   const [dateFrom, setDateFrom] = useState('');
   const [dateTo, setDateTo] = useState('');
@@ -424,6 +443,17 @@ export function ReportsView({
       : `Rows: ${visibleRowCount}`
   }${activeFilterSummary ? ` · ${activeFilterSummary}` : ''}`;
 
+  if (!canViewCurrentFixed || (!fixedReportKey && allowedReportList.length === 0)) {
+    return (
+      <div className="rounded-2xl border border-amber-200 bg-amber-50 p-6 text-sm text-amber-900">
+        <p className="font-bold">Access Restricted</p>
+        <p className="mt-1 text-xs text-amber-800">
+          You do not have permission to view this report. Contact an administrator to update your <span className="font-semibold">User Permissions</span>.
+        </p>
+      </div>
+    );
+  }
+
   return (
     <div className="min-w-0 space-y-5">
       <div className="no-print flex flex-col gap-4 rounded-xl border border-[#D8E2EE] bg-white p-5">
@@ -435,7 +465,7 @@ export function ReportsView({
             <p className="mt-0.5 text-xs text-[#5A6F87]">
               {fixedReportKey
                 ? reportData.subtitleNote || `Magic Bus India Foundation · ${reportData.title}`
-                : `${REPORT_LIST.length} audit-ready stock, summary, ledger, variant, transfer, and consumption reports`}
+                : `${allowedReportList.length} audit-ready stock, summary, ledger, variant, transfer, and consumption reports`}
             </p>
           </div>
           <div className="flex shrink-0 flex-wrap items-center gap-2 lg:flex-nowrap">
@@ -453,70 +483,74 @@ export function ReportsView({
               <Printer className="h-3.5 w-3.5" />
               {isStockSummaryReport ? 'Print Format' : 'Print'}
             </button>
-            <button
-              type="button"
-              onClick={() => {
-                if (groupedExportPayload) {
-                  exportTableToExcel(
-                    `MagicBus_${activeReportKey}`,
-                    reportData.title,
-                    reportData.columns,
-                    groupedExportPayload.rows,
-                    {
-                      title: `Magic Bus India Foundation — ${reportData.title}`,
-                      subtitle: exportSubtitle,
-                      totalsRow: groupedExportPayload.totalsRow,
-                      numericColIndices: reportData.numericColIndices,
-                      rowMeta: groupedExportPayload.rowMeta,
-                    },
-                  );
-                } else {
-                  exportTableToExcel(
-                    `MagicBus_${activeReportKey}`,
-                    reportData.title,
-                    reportData.columns,
-                    filteredAndSortedRows,
-                    { totalsRow, numericColIndices: reportData.numericColIndices },
-                  );
-                }
-              }}
-              className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-[#D8E2EE] bg-white px-3 text-xs font-medium text-[#0F2942] hover:bg-[#F8FAFC] whitespace-nowrap shrink-0"
-            >
-              <FileSpreadsheet className="h-3.5 w-3.5 text-[#15803D]" />
-              Export Excel
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                if (groupedExportPayload) {
-                  exportTableToPdf(
-                    `MagicBus_${activeReportKey}`,
-                    reportData.title,
-                    exportSubtitle,
-                    reportData.columns,
-                    groupedExportPayload.rows,
-                    {
-                      totalsRow: groupedExportPayload.totalsRow,
-                      numericColIndices: reportData.numericColIndices,
-                      rowMeta: groupedExportPayload.rowMeta,
-                    },
-                  );
-                } else {
-                  exportTableToPdf(
-                    `MagicBus_${activeReportKey}`,
-                    reportData.title,
-                    exportSubtitle,
-                    reportData.columns,
-                    filteredAndSortedRows,
-                    { totalsRow, numericColIndices: reportData.numericColIndices },
-                  );
-                }
-              }}
-              className="inline-flex h-9 items-center gap-1.5 rounded-lg bg-[#0B2E59] px-3.5 text-xs font-semibold text-white hover:bg-[#12417A] whitespace-nowrap shrink-0"
-            >
-              <Download className="h-3.5 w-3.5" />
-              Export PDF
-            </button>
+            {canExportReports && (
+              <>
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (groupedExportPayload) {
+                      exportTableToExcel(
+                        `MagicBus_${activeReportKey}`,
+                        reportData.title,
+                        reportData.columns,
+                        groupedExportPayload.rows,
+                        {
+                          title: `Magic Bus India Foundation — ${reportData.title}`,
+                          subtitle: exportSubtitle,
+                          totalsRow: groupedExportPayload.totalsRow,
+                          numericColIndices: reportData.numericColIndices,
+                          rowMeta: groupedExportPayload.rowMeta,
+                        },
+                      );
+                    } else {
+                      exportTableToExcel(
+                        `MagicBus_${activeReportKey}`,
+                        reportData.title,
+                        reportData.columns,
+                        filteredAndSortedRows,
+                        { totalsRow, numericColIndices: reportData.numericColIndices },
+                      );
+                    }
+                  }}
+                  className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-[#D8E2EE] bg-white px-3 text-xs font-medium text-[#0F2942] hover:bg-[#F8FAFC] whitespace-nowrap shrink-0"
+                >
+                  <FileSpreadsheet className="h-3.5 w-3.5 text-[#15803D]" />
+                  Export Excel
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (groupedExportPayload) {
+                      exportTableToPdf(
+                        `MagicBus_${activeReportKey}`,
+                        reportData.title,
+                        exportSubtitle,
+                        reportData.columns,
+                        groupedExportPayload.rows,
+                        {
+                          totalsRow: groupedExportPayload.totalsRow,
+                          numericColIndices: reportData.numericColIndices,
+                          rowMeta: groupedExportPayload.rowMeta,
+                        },
+                      );
+                    } else {
+                      exportTableToPdf(
+                        `MagicBus_${activeReportKey}`,
+                        reportData.title,
+                        exportSubtitle,
+                        reportData.columns,
+                        filteredAndSortedRows,
+                        { totalsRow, numericColIndices: reportData.numericColIndices },
+                      );
+                    }
+                  }}
+                  className="inline-flex h-9 items-center gap-1.5 rounded-lg bg-[#0B2E59] px-3.5 text-xs font-semibold text-white hover:bg-[#12417A] whitespace-nowrap shrink-0"
+                >
+                  <Download className="h-3.5 w-3.5" />
+                  Export PDF
+                </button>
+              </>
+            )}
           </div>
         </div>
 
@@ -555,7 +589,11 @@ export function ReportsView({
                     ['Transfer', 'Inter-Project Stock Transfers'],
                   ] as const
                 ).flatMap(([groupKey, groupLabel]) =>
-                  REPORT_LIST.filter((r) => r.group === groupKey).map((r) => ({
+                  REPORT_LIST.filter(
+                    (r) =>
+                      r.group === groupKey &&
+                      allowedReportList.some((allowed) => allowed.key === r.key),
+                  ).map((r) => ({
                     value: r.key,
                     label: r.title,
                     group: groupLabel,

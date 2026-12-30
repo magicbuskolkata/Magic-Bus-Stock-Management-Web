@@ -6,8 +6,10 @@ import {
 } from 'lucide-react';
 import type { UserAccount } from '../types/inventory';
 import {
+  getRememberedLoginEmail,
   isAllowedStockEmail,
   loginWithCredentials,
+  setRememberedLoginEmail,
 } from '../utils/apiClient';
 
 interface StockLoginViewProps {
@@ -21,10 +23,17 @@ export function StockLoginView({
   restrictionNotice,
   onAuthenticated,
 }: StockLoginViewProps) {
-  const [email, setEmail] = useState('');
-  const [rememberMe, setRememberMe] = useState(false);
+  const [email, setEmail] = useState(() => getRememberedLoginEmail());
+  const [rememberMe, setRememberMe] = useState(() => Boolean(getRememberedLoginEmail()));
   const [submitting, setSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+
+  const handleRememberMeChange = (checked: boolean) => {
+    setRememberMe(checked);
+    if (!checked) {
+      setRememberedLoginEmail(null);
+    }
+  };
 
   const handleLoginSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -41,6 +50,7 @@ export function StockLoginView({
         email: cleanEmail,
         rememberMe,
       });
+      setRememberedLoginEmail(rememberMe ? cleanEmail : null);
       onAuthenticated(user);
     } catch (err) {
       setErrorMsg(
@@ -163,12 +173,16 @@ export function StockLoginView({
               </div>
 
               <div className="flex items-center justify-between pt-0.5">
-                <label className="inline-flex cursor-pointer items-center gap-2 text-xs text-[#5A6F87]">
+                <label
+                  htmlFor="remember-me"
+                  className="inline-flex cursor-pointer select-none items-center gap-2 text-xs text-[#5A6F87]"
+                >
                   <input
+                    id="remember-me"
                     type="checkbox"
                     checked={rememberMe}
-                    onChange={(e) => setRememberMe(e.target.checked)}
-                    className="h-4 w-4 rounded border-[#D8E2EE] text-[#0B2E59] focus:ring-[#0B2E59]"
+                    onChange={(e) => handleRememberMeChange(e.target.checked)}
+                    className="h-4 w-4 cursor-pointer rounded border-[#D8E2EE] accent-[#0B2E59] focus:ring-[#0B2E59]"
                   />
                   <span>Remember Me</span>
                 </label>

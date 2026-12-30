@@ -1,6 +1,6 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { AlertTriangle, Download, Edit3, FileSpreadsheet, Plus, Search, Trash2 } from 'lucide-react';
-import type { OpeningStockEntry, StockDatabase, UserRole } from '../types/inventory';
+import type { OpeningStockEntry, OperatorIdentity, StockDatabase, UserRole } from '../types/inventory';
 import { apiRequest } from '../utils/apiClient';
 import { exportTableToExcel, parseOpeningStockFromExcel } from '../utils/excelAndPdf';
 import {
@@ -19,12 +19,13 @@ import {
   getVariantDisplayLabel,
   LEGACY_UNSPECIFIED_VARIANT_ID,
 } from '../utils/stockEngine';
-import { isAdminRole, normalizeUserRole } from '../utils/userPermissions';
+import { hasGranularPermission, isAdminRole, normalizeUserRole } from '../utils/userPermissions';
 import { SearchableSelect } from './SearchableSelect';
 
 interface OpeningStockViewProps {
   db: StockDatabase;
   userRole: UserRole;
+  currentUser?: OperatorIdentity;
   onRefresh: () => Promise<void>;
   onNotify: (type: 'success' | 'error', msg: string) => void;
 }
@@ -32,12 +33,20 @@ interface OpeningStockViewProps {
 export function OpeningStockView({
   db,
   userRole,
+  currentUser,
   onRefresh,
   onNotify,
 }: OpeningStockViewProps) {
   const canonicalRole = normalizeUserRole(userRole);
-  const canCreate = canonicalRole === 'Admin' || canonicalRole === 'Store Manager' || canonicalRole === 'Store Officer';
-  const isAdmin = isAdminRole(userRole);
+  const legacyCanCreate = canonicalRole === 'Admin' || canonicalRole === 'Store Manager' || canonicalRole === 'Store Officer';
+  const legacyIsAdmin = isAdminRole(userRole);
+  const canView = currentUser ? hasGranularPermission(currentUser, 'opening.view') : true;
+  const canAdd = currentUser ? hasGranularPermission(currentUser, 'opening.add') : legacyCanCreate;
+  const canEdit = currentUser ? hasGranularPermission(currentUser, 'opening.edit') : legacyIsAdmin;
+  const canDelete = currentUser ? hasGranularPermission(currentUser, 'opening.delete') : legacyIsAdmin;
+  const canExport = currentUser ? hasGranularPermission(currentUser, 'reports.export') : true;
+  const canCreate = canAdd;
+  const isAdmin = canEdit || canDelete;
 
   const [openingDate, setOpeningDate] = useState('2026-04-01');
   const [projectId, setProjectId] = useState('');
@@ -89,6 +98,17 @@ export function OpeningStockView({
         })),
     [db.locations],
   );
+
+  useEffect(() => {
+    if (activeLocationOptions.length === 1 && !locationId) {
+      setLocationId(activeLocationOptions[0].value);
+    } else if (
+      locationId &&
+      !activeLocationOptions.some((opt) => opt.value === locationId)
+    ) {
+      setLocationId(activeLocationOptions.length === 1 ? activeLocationOptions[0].value : '');
+    }
+  }, [activeLocationOptions, locationId]);
 
   const missingLocationCount = useMemo(
     () => countMissingLocationRecords(db.openingStock, locationIndex),
@@ -584,6 +604,14 @@ export function OpeningStockView({
       )}
 
       {/* Opening Stock Ledger */}
+      {!canView ? (
+        <section className="rounded-2xl border border-amber-200 bg-amber-50 px-5 py-4 text-xs text-amber-900">
+          <p className="font-bold">Opening Stock List Hidden (Add-Only Mode)</p>
+          <p className="mt-1 text-amber-800">
+            You do not have <span className="font-semibold">Opening Stock View</span> permission. Existing records are hidden, but you can submit new entries using the form above if enabled.
+          </p>
+        </section>
+      ) : (
       <section className="rounded-2xl border border-slate-200/90 bg-white p-5">
         {missingLocationCount > 0 && (
           <div className="mb-4 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-300 bg-amber-50 px-4 py-2.5 text-xs text-amber-900">
@@ -672,38 +700,40 @@ export function OpeningStockView({
                 className="h-8 w-44 rounded-lg border border-slate-300 pl-8 pr-2.5 text-xs"
               />
             </div>
-            <button
-              type="button"
-              onClick={() =>
-                exportTableToExcel(
-                  'MagicBus_Opening_Stock',
-                  'Opening Stock',
-                  ['Entry ID', 'Opening Date', 'Project ID', 'Project Name', 'Location ID', 'Location Name', 'Item Code', 'Item Name', 'Variant SKU', 'Quantity', 'Unit', 'Entered By', 'Remarks'],
-                  filteredOpeningEntries.map((e) => {
-                    const loc = resolveEntryLocation(e, locationIndex);
-                    return [
-                      e.openingEntryId,
-                      e.openingDate,
-                      e.projectId,
-                      projectMap.get(e.projectId)?.projectName || e.projectName,
-                      loc.locationId,
-                      loc.locationName,
-                      e.itemCode,
-                      e.itemName,
-                      e.variantSku || variantMap.get(e.variantId || '')?.variantSku || '',
-                      e.itemQuantity,
-                      e.unit,
-                      e.enteredBy,
-                      e.remarks,
-                    ];
-                  }),
-                )
-              }
-              className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-slate-300 px-3 text-xs font-medium text-slate-700 hover:bg-slate-50 whitespace-nowrap shrink-0"
-            >
-              <Download className="h-3.5 w-3.5 text-emerald-700" />
-              Export Excel
-            </button>
+            {canExport && (
+              <button
+                type="button"
+                onClick={() =>
+                  exportTableToExcel(
+                    'MagicBus_Opening_Stock',
+                    'Opening Stock',
+                    ['Entry ID', 'Opening Date', 'Project ID', 'Project Name', 'Location ID', 'Location Name', 'Item Code', 'Item Name', 'Variant SKU', 'Quantity', 'Unit', 'Entered By', 'Remarks'],
+                    filteredOpeningEntries.map((e) => {
+                      const loc = resolveEntryLocation(e, locationIndex);
+                      return [
+                        e.openingEntryId,
+                        e.openingDate,
+                        e.projectId,
+                        projectMap.get(e.projectId)?.projectName || e.projectName,
+                        loc.locationId,
+                        loc.locationName,
+                        e.itemCode,
+                        e.itemName,
+                        e.variantSku || variantMap.get(e.variantId || '')?.variantSku || '',
+                        e.itemQuantity,
+                        e.unit,
+                        e.enteredBy,
+                        e.remarks,
+                      ];
+                    }),
+                  )
+                }
+                className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-slate-300 px-3 text-xs font-medium text-slate-700 hover:bg-slate-50 whitespace-nowrap shrink-0"
+              >
+                <Download className="h-3.5 w-3.5 text-emerald-700" />
+                Export Excel
+              </button>
+            )}
           </div>
         </div>
         <div className="mt-4 overflow-x-auto">
@@ -777,33 +807,37 @@ export function OpeningStockView({
                   {isAdmin && (
                     <td className="py-2.5 text-right whitespace-nowrap">
                       <div className="inline-flex items-center gap-1">
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setEditingEntry(entry);
-                            setEditQty(String(entry.itemQuantity));
-                            setEditLocationId(entry.locationId || '');
-                            setEditLocationError('');
-                            setEditReason('');
-                          }}
-                          aria-label={editLabel}
-                          title="Edit / Assign Location"
-                          className="rounded p-1 text-slate-500 hover:bg-slate-100 hover:text-slate-900"
-                        >
-                          <Edit3 className="h-3.5 w-3.5" />
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setDeletingEntry(entry);
-                            setDeleteReason('');
-                          }}
-                          aria-label={`Delete opening entry ${entry.openingEntryId}`}
-                          title="Delete Opening Entry"
-                          className="rounded p-1 text-slate-400 hover:bg-red-50 hover:text-red-600"
-                        >
-                          <Trash2 className="h-3.5 w-3.5" />
-                        </button>
+                        {canEdit && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setEditingEntry(entry);
+                              setEditQty(String(entry.itemQuantity));
+                              setEditLocationId(entry.locationId || '');
+                              setEditLocationError('');
+                              setEditReason('');
+                            }}
+                            aria-label={editLabel}
+                            title="Edit / Assign Location"
+                            className="rounded p-1 text-slate-500 hover:bg-slate-100 hover:text-slate-900"
+                          >
+                            <Edit3 className="h-3.5 w-3.5" />
+                          </button>
+                        )}
+                        {canDelete && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setDeletingEntry(entry);
+                              setDeleteReason('');
+                            }}
+                            aria-label={`Delete opening entry ${entry.openingEntryId}`}
+                            title="Delete Opening Entry"
+                            className="rounded p-1 text-slate-400 hover:bg-red-50 hover:text-red-600"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                          </button>
+                        )}
                       </div>
                     </td>
                   )}
@@ -814,6 +848,7 @@ export function OpeningStockView({
           </table>
         </div>
       </section>
+      )}
 
       {editingEntry && (
         <div

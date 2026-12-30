@@ -17,6 +17,7 @@ import { getGasConfig } from '../utils/gasBridge';
 import type {
   ExtractedPODocument,
   InwardStockEntry,
+  OperatorIdentity,
   StockDatabase,
   UserRole,
 } from '../types/inventory';
@@ -41,12 +42,13 @@ import {
   getVariantDisplayLabel,
   LEGACY_UNSPECIFIED_VARIANT_ID,
 } from '../utils/stockEngine';
-import { isAdminRole, normalizeUserRole } from '../utils/userPermissions';
+import { hasGranularPermission, isAdminRole, normalizeUserRole } from '../utils/userPermissions';
 import { SearchableSelect } from './SearchableSelect';
 
 interface InwardStockViewProps {
   db: StockDatabase;
   userRole: UserRole;
+  currentUser?: OperatorIdentity;
   onRefresh: () => Promise<void>;
   onNotify: (type: 'success' | 'error', msg: string) => void;
 }
@@ -54,12 +56,20 @@ interface InwardStockViewProps {
 export function InwardStockView({
   db,
   userRole,
+  currentUser,
   onRefresh,
   onNotify,
 }: InwardStockViewProps) {
   const canonicalRole = normalizeUserRole(userRole);
-  const canEdit = canonicalRole === 'Admin' || canonicalRole === 'Store Manager' || canonicalRole === 'Store Officer';
-  const isAdmin = isAdminRole(userRole);
+  const legacyCanEdit = canonicalRole === 'Admin' || canonicalRole === 'Store Manager' || canonicalRole === 'Store Officer';
+  const legacyIsAdmin = isAdminRole(userRole);
+  const canView = currentUser ? hasGranularPermission(currentUser, 'inwards.view') : true;
+  const canAdd = currentUser ? hasGranularPermission(currentUser, 'inwards.add') : legacyCanEdit;
+  const canEditRow = currentUser ? hasGranularPermission(currentUser, 'inwards.edit') : legacyCanEdit;
+  const canDeleteRow = currentUser ? hasGranularPermission(currentUser, 'inwards.delete') : legacyCanEdit;
+  const canEdit = canAdd;
+  const isAdmin = currentUser ? canEditRow && canDeleteRow : legacyIsAdmin;
+  const showRowActions = canEditRow || canDeleteRow;
 
   const [mode, setMode] = useState<'manual' | 'pdf'>('manual');
   const [saving, setSaving] = useState(false);
@@ -184,6 +194,17 @@ export function InwardStockView({
         })),
     [db.locations],
   );
+
+  useEffect(() => {
+    if (activeLocationOptions.length === 1 && !locationId) {
+      setLocationId(activeLocationOptions[0].value);
+    } else if (
+      locationId &&
+      !activeLocationOptions.some((opt) => opt.value === locationId)
+    ) {
+      setLocationId(activeLocationOptions.length === 1 ? activeLocationOptions[0].value : '');
+    }
+  }, [activeLocationOptions, locationId]);
 
   const getPoDocKey = (doc: ExtractedPODocument) =>
     doc.storedFileUrl || `${doc.fileName}::${doc.poNumber}::${doc.poCreatedDate}`;
@@ -1556,6 +1577,14 @@ export function InwardStockView({
       )}
 
       {/* Inward Stock Register Table */}
+      {!canView ? (
+        <section className="rounded-2xl border border-amber-200 bg-amber-50 px-5 py-4 text-xs text-amber-900">
+          <p className="font-bold">Inward Stock History Hidden (Add-Only Mode)</p>
+          <p className="mt-1 text-amber-800">
+            You do not have <span className="font-semibold">Inward Stock View</span> permission. Existing GRN records are hidden, but you can record new stock entries above if enabled.
+          </p>
+        </section>
+      ) : (
       <section className="rounded-2xl border border-slate-200/90 bg-white p-5">
         {missingLocationCount > 0 && (
           <div className="mb-4 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-300 bg-amber-50 px-4 py-2.5 text-xs text-amber-900">
@@ -1615,14 +1644,14 @@ export function InwardStockView({
                 <th className="py-2.5 pr-3 text-right font-medium">Recv / Accepted</th>
                 <th className="py-2.5 pr-3 text-right font-medium">Line Amount</th>
                 <th className="py-2.5 pr-3 font-medium">Status</th>
-                {canEdit && <th className="py-2.5 text-right font-medium">Action</th>}
+                {showRowActions && <th className="py-2.5 text-right font-medium">Action</th>}
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100">
               {filteredInwards.length === 0 && (
                 <tr>
                   <td
-                    colSpan={canEdit ? 12 : 11}
+                    colSpan={showRowActions ? 12 : 11}
                     className="py-8 text-center text-xs text-slate-500"
                   >
                     {db.inwardsStock.length === 0
@@ -1717,10 +1746,10 @@ export function InwardStockView({
                       {row.postingStatus}
                     </span>
                   </td>
-                  {canEdit && (
+                  {showRowActions && (
                     <td className="py-2.5 text-right whitespace-nowrap">
                       <div className="inline-flex items-center gap-1.5">
-                        {(row.postingStatus === 'Draft' || isAdmin) && (
+                        {canEditRow && (row.postingStatus === 'Draft' || isAdmin) && (
                           <button
                             type="button"
                             onClick={() => openEditInwardModal(row)}
@@ -1732,7 +1761,7 @@ export function InwardStockView({
                             Edit
                           </button>
                         )}
-                        {row.postingStatus === 'Draft' && (
+                        {canEditRow && row.postingStatus === 'Draft' && (
                           <button
                             type="button"
                             onClick={() => handleStatusChange(row.inwardEntryId, 'Confirmed')}
@@ -1743,7 +1772,8 @@ export function InwardStockView({
                             Confirm
                           </button>
                         )}
-                        {row.postingStatus !== 'Cancelled' &&
+                        {canDeleteRow &&
+                          row.postingStatus !== 'Cancelled' &&
                           (row.postingStatus === 'Draft' || isAdmin) && (
                             <button
                               type="button"
@@ -1765,6 +1795,7 @@ export function InwardStockView({
           </table>
         </div>
       </section>
+      )}
 
       {editingEntry && (
         <div

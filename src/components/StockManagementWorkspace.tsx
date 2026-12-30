@@ -1,4 +1,4 @@
-import { lazy, Suspense, useCallback, useEffect, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useMemo, useState } from 'react';
 import {
   AlertCircle,
   ArrowDownLeft,
@@ -32,10 +32,19 @@ import {
 } from 'lucide-react';
 import type { OperatorIdentity, StockDatabase } from '../types/inventory';
 import { verifySettingsPassword } from '../utils/settingsLock';
-import { canUserAccessModule, canUserManageUsers } from '../utils/userPermissions';
+import {
+  canUserAccessModule,
+  canUserManageUsers,
+  filterAuthorizedLocations,
+  hasAnyGranularPermission,
+  hasGranularPermission,
+  isLocationIdAuthorized,
+  resolveUserLocationScope,
+} from '../utils/userPermissions';
 import {
   ApiError,
   consumePrefetchedBootstrap,
+  fetchCurrentUser,
   getGasSessionToken,
   apiRequest,
 } from '../utils/apiClient';
@@ -54,6 +63,7 @@ import {
 } from '../utils/googleWorkspaceSync';
 import { StockErrorBoundary } from './StockErrorBoundary';
 import { normalizeStockDatabase } from '../utils/stockDbNormalize';
+import { buildStockSummaryRows } from '../utils/stockEngine';
 import type { MasterTab } from './MastersView';
 import type { ReportKey } from '../utils/reportBuilders';
 
@@ -163,12 +173,17 @@ interface StockManagementWorkspaceProps {
 const BUDGET_DASHBOARD_HOME_URL = 'https://magicbuskolkata.github.io/Budget-Dashboard/';
 
 export function StockManagementWorkspace({
-  sessionUser,
+  sessionUser: initialSessionUser,
   activeSection,
   onSelectSection,
   onNavigateHome,
   onLogout,
 }: StockManagementWorkspaceProps) {
+  const [liveSessionUser, setLiveSessionUser] = useState<OperatorIdentity>(initialSessionUser);
+  useEffect(() => {
+    setLiveSessionUser(initialSessionUser);
+  }, [initialSessionUser]);
+  const sessionUser = liveSessionUser;
   const [db, setDb] = useState<StockDatabase | null>(null);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
@@ -273,6 +288,71 @@ export function StockManagementWorkspace({
 
   const operatorRole = sessionUser.role;
 
+  const locationScope = useMemo(
+    () => resolveUserLocationScope(sessionUser, db?.locations || []),
+    [sessionUser, db?.locations],
+  );
+
+  const authorizedLocations = useMemo(
+    () => filterAuthorizedLocations(db?.locations || [], locationScope),
+    [db?.locations, locationScope],
+  );
+
+  const scopedDb = useMemo<StockDatabase | null>(() => {
+    if (!db) return null;
+    if (locationScope.isAllLocations) return db;
+    if (!locationScope.hasValidLocation) {
+      return {
+        ...db,
+        openingStock: [],
+        inwardsStock: [],
+        outwardsStock: [],
+        interProjectTransfers: [],
+        stockSummary: [],
+      };
+    }
+    const scopedBase: StockDatabase = {
+      ...db,
+      openingStock: (db.openingStock || []).filter((r) =>
+        isLocationIdAuthorized(locationScope, r.locationId),
+      ),
+      inwardsStock: (db.inwardsStock || []).filter((r) =>
+        isLocationIdAuthorized(locationScope, r.locationId),
+      ),
+      outwardsStock: (db.outwardsStock || []).filter((r) =>
+        isLocationIdAuthorized(locationScope, r.locationId),
+      ),
+      interProjectTransfers: (db.interProjectTransfers || []).filter(
+        (r) =>
+          isLocationIdAuthorized(locationScope, r.sourceLocationId) ||
+          isLocationIdAuthorized(locationScope, r.destinationLocationId),
+      ),
+      stockSummary: [],
+    };
+    const summaryFilter =
+      locationScope.locationIds.length === 1
+        ? { locationId: locationScope.locationIds[0] }
+        : {};
+    return {
+      ...scopedBase,
+      stockSummary: buildStockSummaryRows(scopedBase, summaryFilter),
+    };
+  }, [db, locationScope]);
+
+  const scopedViewDb = useMemo<StockDatabase | null>(() => {
+    if (!scopedDb) return null;
+    if (locationScope.isAllLocations) return scopedDb;
+    return {
+      ...scopedDb,
+      locations: authorizedLocations,
+    };
+  }, [scopedDb, authorizedLocations, locationScope.isAllLocations]);
+
+  const authorizedLocationIds = useMemo(
+    () => (locationScope.isAllLocations ? undefined : locationScope.locationIds),
+    [locationScope.isAllLocations, locationScope.locationIds],
+  );
+
   const notify = useCallback((type: 'success' | 'error', msg: string) => {
     const id = Date.now() + Math.random();
     setToast({ id, type, msg });
@@ -335,6 +415,13 @@ export function StockManagementWorkspace({
         throw new Error('Stock Register returned an unexpected response format. Please retry.');
       }
       setDb(normalized);
+      if (forceFresh) {
+        fetchCurrentUser()
+          .then((fresh) => {
+            if (fresh) setLiveSessionUser(fresh);
+          })
+          .catch(() => {});
+      }
     } catch (err) {
       if (err instanceof ApiError && err.status === 401) {
         setDb(null);
@@ -611,12 +698,42 @@ export function StockManagementWorkspace({
     );
   }
 
+  const canViewDashboard = hasGranularPermission(sessionUser, 'dashboard.view');
+  const canAccessStockRegister = hasGranularPermission(sessionUser, 'stockRegister.view');
+  const canAccessOpening = hasAnyGranularPermission(sessionUser, ['opening.view', 'opening.add']);
+  const canAccessInwards = hasAnyGranularPermission(sessionUser, ['inwards.view', 'inwards.add']);
+  const canAccessOutwards = hasAnyGranularPermission(sessionUser, ['outwards.view', 'outwards.add']);
+  const canAccessTransfers = hasAnyGranularPermission(sessionUser, ['transfers.view', 'transfers.add']);
+  const canAccessReports = hasAnyGranularPermission(sessionUser, [
+    'reports.view',
+    'stockSummary.view',
+    'stockRegister.view',
+    'history.view',
+    'lowStock.view',
+    'zeroStock.view',
+    'projectStock.view',
+    'itemStock.view',
+    'locationStock.view',
+  ]);
+  const canAccessLocationStock = hasGranularPermission(sessionUser, 'locationStock.view');
+  const canAccessDocuments = hasGranularPermission(sessionUser, 'documents.view');
+  const canViewUserManagement =
+    hasGranularPermission(sessionUser, 'userPermissions.manage') ||
+    hasGranularPermission(sessionUser, 'audit.view') ||
+    canUserManageUsers(sessionUser) ||
+    canUserAccessModule(sessionUser, 'audit', 'read');
+  const canAccessSettingsArea =
+    hasGranularPermission(sessionUser, 'settings.manage') ||
+    hasGranularPermission(sessionUser, 'backups.manage') ||
+    canViewUserManagement;
+
   const primaryNavItems: Array<{
     id: string;
     label: string;
     icon: typeof LayoutDashboard;
     isActive: boolean;
     locked?: boolean;
+    visible: boolean;
     onClick: () => void;
   }> = [
     {
@@ -624,6 +741,7 @@ export function StockManagementWorkspace({
       label: 'Dashboard',
       icon: LayoutDashboard,
       isActive: activeSection === 'dashboard',
+      visible: canViewDashboard,
       onClick: () => {
         setTransferTabActive(false);
         setDashboardSubTab('overview');
@@ -635,6 +753,7 @@ export function StockManagementWorkspace({
       label: 'Stock Register',
       icon: BookOpenCheck,
       isActive: activeSection === 'stock-register',
+      visible: canAccessStockRegister,
       onClick: () => {
         setTransferTabActive(false);
         onSelectSection('stock-register');
@@ -645,6 +764,7 @@ export function StockManagementWorkspace({
       label: 'Add Stock',
       icon: PackagePlus,
       isActive: activeSection === 'inwards',
+      visible: canAccessInwards,
       onClick: () => {
         setTransferTabActive(false);
         onSelectSection('inwards');
@@ -655,6 +775,7 @@ export function StockManagementWorkspace({
       label: 'Issue Material',
       icon: ArrowUpRight,
       isActive: activeSection === 'outwards' && !transferTabActive,
+      visible: canAccessOutwards,
       onClick: () => handleOpenOutwardIssue(''),
     },
     {
@@ -662,6 +783,7 @@ export function StockManagementWorkspace({
       label: 'Stock Transfer',
       icon: ArrowLeftRight,
       isActive: activeSection === 'outwards' && transferTabActive,
+      visible: canAccessTransfers,
       onClick: () => handleOpenTransferTab(''),
     },
     {
@@ -669,6 +791,7 @@ export function StockManagementWorkspace({
       label: 'Reports',
       icon: BarChart3,
       isActive: activeSection === 'reports',
+      visible: canAccessReports,
       onClick: () => {
         setTransferTabActive(false);
         onSelectSection('reports');
@@ -680,28 +803,68 @@ export function StockManagementWorkspace({
       icon: Settings,
       isActive: activeSection === 'settings' || activeSection === 'users',
       locked: !settingsUnlocked,
+      visible: canAccessSettingsArea,
       onClick: handleRequestSettingsAccess,
     },
-  ];
-
-  const canViewUserManagement =
-    canUserManageUsers(sessionUser) || canUserAccessModule(sessionUser, 'audit', 'read');
+  ].filter((item) => item.visible);
 
   const secondaryNavItems: Array<{
     key: StockNavKey;
     label: string;
     icon: typeof LayoutDashboard;
+    visible: boolean;
   }> = [
-    { key: 'opening-stock', label: 'Opening Stock', icon: ArrowDownLeft },
-    { key: 'location-stock', label: 'Location Stock', icon: MapPin },
-    { key: 'item-master', label: 'Item Master', icon: Package },
-    { key: 'variant-master', label: 'Variant Master', icon: Layers },
-    { key: 'project-master', label: 'Project Master', icon: Briefcase },
-    { key: 'category-master', label: 'Category Master', icon: Tags },
-    { key: 'location-master', label: 'Location Master', icon: MapPin },
-    { key: 'employee-master', label: 'Employee Master', icon: FolderKanban },
-    { key: 'documents', label: 'Documents', icon: FileArchive },
-  ];
+    { key: 'opening-stock', label: 'Opening Stock', icon: ArrowDownLeft, visible: canAccessOpening },
+    { key: 'location-stock', label: 'Location Stock', icon: MapPin, visible: canAccessLocationStock },
+    { key: 'item-master', label: 'Item Master', icon: Package, visible: hasAnyGranularPermission(sessionUser, ['items.view', 'items.add', 'units.view', 'units.add']) },
+    { key: 'variant-master', label: 'Variant Master', icon: Layers, visible: hasAnyGranularPermission(sessionUser, ['variants.view', 'variants.add']) },
+    { key: 'project-master', label: 'Project Master', icon: Briefcase, visible: hasAnyGranularPermission(sessionUser, ['projects.view', 'projects.add']) },
+    { key: 'category-master', label: 'Category Master', icon: Tags, visible: hasAnyGranularPermission(sessionUser, ['categories.view', 'categories.add']) },
+    { key: 'location-master', label: 'Location Master', icon: MapPin, visible: hasAnyGranularPermission(sessionUser, ['locations.view', 'locations.add']) },
+    { key: 'employee-master', label: 'Employee Master', icon: FolderKanban, visible: hasAnyGranularPermission(sessionUser, ['employees.view', 'employees.add']) },
+    { key: 'documents', label: 'Documents', icon: FileArchive, visible: canAccessDocuments },
+  ].filter((item) => item.visible);
+
+  const isSectionAllowed = (() => {
+    switch (activeSection) {
+      case 'dashboard':
+        return canViewDashboard;
+      case 'stock-register':
+        return canAccessStockRegister;
+      case 'opening-stock':
+        return canAccessOpening;
+      case 'inwards':
+        return canAccessInwards;
+      case 'outwards':
+        return canAccessOutwards || canAccessTransfers;
+      case 'location-stock':
+        return canAccessLocationStock;
+      case 'reports':
+        return canAccessReports;
+      case 'documents':
+        return canAccessDocuments;
+      case 'item-master':
+        return hasAnyGranularPermission(sessionUser, ['items.view', 'items.add', 'items.edit', 'items.delete']);
+      case 'variant-master':
+        return hasAnyGranularPermission(sessionUser, ['variants.view', 'variants.add', 'variants.edit', 'variants.delete']);
+      case 'project-master':
+        return hasAnyGranularPermission(sessionUser, ['projects.view', 'projects.add', 'projects.edit', 'projects.delete']);
+      case 'category-master':
+        return hasAnyGranularPermission(sessionUser, ['categories.view', 'categories.add', 'categories.edit', 'categories.delete']);
+      case 'location-master':
+        return hasAnyGranularPermission(sessionUser, ['locations.view', 'locations.add', 'locations.edit', 'locations.delete']);
+      case 'employee-master':
+        return hasAnyGranularPermission(sessionUser, ['employees.view', 'employees.add', 'employees.edit', 'employees.delete']);
+      case 'units-master':
+        return hasAnyGranularPermission(sessionUser, ['units.view', 'units.add', 'units.edit', 'units.delete']);
+      case 'users':
+        return canViewUserManagement;
+      case 'settings':
+        return canAccessSettingsArea;
+      default:
+        return false;
+    }
+  })();
 
   const isSecondaryActive = secondaryNavItems.some(
     (item) =>
@@ -1248,9 +1411,32 @@ export function StockManagementWorkspace({
                 </div>
               }
             >
-            {activeSection === 'dashboard' && (
+            {!locationScope.hasValidLocation &&
+              activeSection !== 'settings' &&
+              activeSection !== 'users' &&
+              !masterControlledTab && (
+                <div className="mb-4 flex items-start gap-3 rounded-xl border border-amber-300 bg-amber-50 px-4 py-3 text-xs text-amber-900">
+                  <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-amber-700" />
+                  <div>
+                    <p className="font-bold">No Authorized Location ID Assigned</p>
+                    <p className="mt-0.5 text-amber-800">
+                      Your email (<span className="font-mono">{sessionUser.email}</span>) does not have a valid active Location ID in <span className="font-semibold">User Permissions</span>. Location-specific stock records, entries, and reports are hidden until an Administrator assigns an active Location ID from Location Master.
+                    </p>
+                  </div>
+                </div>
+              )}
+            {!isSectionAllowed && (
+              <div className="mx-auto mt-8 max-w-lg rounded-2xl border border-amber-200 bg-amber-50 p-6 text-center text-sm text-amber-900">
+                <p className="font-bold">Access Restricted</p>
+                <p className="mt-1.5 text-xs text-amber-800">
+                  Your account (<span className="font-mono">{sessionUser.email}</span>) does not have permission to access this module. Contact an administrator to update your <span className="font-semibold">User Permissions</span>.
+                </p>
+              </div>
+            )}
+            {isSectionAllowed && activeSection === 'dashboard' && scopedViewDb && (
               <DashboardView
-                db={db}
+                db={scopedViewDb}
+                currentUser={sessionUser}
                 onNavigate={navigateFromChild}
                 activeTab={dashboardSubTab}
                 onTabChange={setDashboardSubTab}
@@ -1263,10 +1449,11 @@ export function StockManagementWorkspace({
                 onOpenReport={handleOpenReport}
               />
             )}
-            {masterControlledTab && (
+            {isSectionAllowed && masterControlledTab && (
               <MastersView
                 db={db}
                 userRole={operatorRole}
+                currentUser={sessionUser}
                 onRefresh={() => loadBootstrap(true)}
                 onNotify={notify}
                 controlledTab={masterControlledTab}
@@ -1275,27 +1462,30 @@ export function StockManagementWorkspace({
                 onVariantItemFilterChange={setVariantItemFilter}
               />
             )}
-            {activeSection === 'opening-stock' && (
+            {isSectionAllowed && activeSection === 'opening-stock' && scopedViewDb && (
               <OpeningStockView
-                db={db}
-                userRole={operatorRole}
-                onRefresh={() => loadBootstrap(true)}
-                onNotify={notify}
-              />
-            )}
-            {activeSection === 'inwards' && (
-              <InwardStockView
-                db={db}
-                userRole={operatorRole}
-                onRefresh={() => loadBootstrap(true)}
-                onNotify={notify}
-              />
-            )}
-            {activeSection === 'outwards' && (
-              <OutwardStockView
-                db={db}
+                db={scopedViewDb}
                 userRole={operatorRole}
                 currentUser={sessionUser}
+                onRefresh={() => loadBootstrap(true)}
+                onNotify={notify}
+              />
+            )}
+            {isSectionAllowed && activeSection === 'inwards' && scopedViewDb && (
+              <InwardStockView
+                db={scopedViewDb}
+                userRole={operatorRole}
+                currentUser={sessionUser}
+                onRefresh={() => loadBootstrap(true)}
+                onNotify={notify}
+              />
+            )}
+            {isSectionAllowed && activeSection === 'outwards' && scopedDb && (
+              <OutwardStockView
+                db={scopedDb}
+                userRole={operatorRole}
+                currentUser={sessionUser}
+                authorizedLocationIds={authorizedLocationIds}
                 onRefresh={() => loadBootstrap(true)}
                 onNotify={notify}
                 initialSection={outwardNavTarget?.section}
@@ -1303,28 +1493,34 @@ export function StockManagementWorkspace({
                 onClearInitialFocus={() => setOutwardNavTarget(null)}
               />
             )}
-            {activeSection === 'location-stock' && <LocationStockView db={db} />}
-            {activeSection === 'stock-register' && (
+            {isSectionAllowed && activeSection === 'location-stock' && scopedViewDb && (
+              <LocationStockView db={scopedViewDb} currentUser={sessionUser} />
+            )}
+            {isSectionAllowed && activeSection === 'stock-register' && scopedViewDb && (
               <ReportsView
                 key="stock-register-summary"
-                db={db}
+                db={scopedViewDb}
+                currentUser={sessionUser}
                 fixedReportKey="stock-summary"
                 onOpenTransferTab={handleOpenTransferTab}
                 onOpenOutwardIssue={handleOpenOutwardIssue}
               />
             )}
-            {activeSection === 'reports' && (
+            {isSectionAllowed && activeSection === 'reports' && scopedViewDb && (
               <ReportsView
                 key="reports-all"
-                db={db}
+                db={scopedViewDb}
+                currentUser={sessionUser}
                 initialReportKey={initialReportKey}
                 onClearInitialReportKey={() => setInitialReportKey(undefined)}
                 onOpenTransferTab={handleOpenTransferTab}
                 onOpenOutwardIssue={handleOpenOutwardIssue}
               />
             )}
-            {activeSection === 'documents' && <DocumentRegisterView db={db} />}
-            {(activeSection === 'settings' || activeSection === 'users') &&
+            {isSectionAllowed && activeSection === 'documents' && (
+              <DocumentRegisterView db={db} currentUser={sessionUser} />
+            )}
+            {isSectionAllowed && (activeSection === 'settings' || activeSection === 'users') &&
               (settingsUnlocked ? (
                 <div className="space-y-4">
                   <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[#DFE6EF] bg-white px-3 py-2.5 shadow-xs">

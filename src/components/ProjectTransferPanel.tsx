@@ -59,7 +59,7 @@ import {
 } from '../utils/locationStock';
 import { generateNextSequence } from '../utils/numberGenerator';
 import { formatProjectLabel } from '../utils/stockEngine';
-import { normalizeUserRole } from '../utils/userPermissions';
+import { hasGranularPermission, normalizeUserRole } from '../utils/userPermissions';
 import { SearchableSelect } from './SearchableSelect';
 import { type TransferDraftLine, TransferLineItemsEditor } from './TransferLineItemsEditor';
 import {
@@ -99,6 +99,7 @@ interface ProjectTransferPanelProps {
   db: StockDatabase;
   userRole: UserRole;
   currentUser?: OperatorIdentity;
+  authorizedLocationIds?: string[];
   onRefresh: () => Promise<void>;
   onNotify: (type: 'success' | 'error', msg: string) => void;
   initialSearch?: string;
@@ -216,6 +217,7 @@ export function ProjectTransferPanel({
   db,
   userRole,
   currentUser,
+  authorizedLocationIds,
   onRefresh,
   onNotify,
   initialSearch,
@@ -223,10 +225,15 @@ export function ProjectTransferPanel({
   onOpenOutwardIssue,
 }: ProjectTransferPanelProps) {
   const canonicalRole = normalizeUserRole(userRole);
-  const canCreate =
+  const legacyCanCreate =
     canonicalRole === 'Admin' ||
     canonicalRole === 'Store Manager' ||
     canonicalRole === 'Store Officer';
+  const canViewTransfers = currentUser ? hasGranularPermission(currentUser, 'transfers.view') : true;
+  const canAddTransfers = currentUser ? hasGranularPermission(currentUser, 'transfers.add') : legacyCanCreate;
+  const canEditTransfers = currentUser ? hasGranularPermission(currentUser, 'transfers.edit') : legacyCanCreate;
+  const canDeleteTransfers = currentUser ? hasGranularPermission(currentUser, 'transfers.delete') : legacyCanCreate;
+  const canCreate = canAddTransfers;
 
   const transfers = useMemo(
     () => (Array.isArray(db.interProjectTransfers) ? db.interProjectTransfers : []),
@@ -423,6 +430,17 @@ export function ProjectTransferPanel({
     [db.locations],
   );
 
+  const authorizedLocationIdSet = useMemo(() => {
+    if (!authorizedLocationIds) return null;
+    return new Set(authorizedLocationIds.map((id) => String(id).trim().toLowerCase()).filter(Boolean));
+  }, [authorizedLocationIds]);
+
+  const authorizedLocationsList = useMemo(() => {
+    const all = db.locations || [];
+    if (!authorizedLocationIdSet) return all;
+    return all.filter((l) => authorizedLocationIdSet.has(String(l.locationId || '').trim().toLowerCase()));
+  }, [db.locations, authorizedLocationIdSet]);
+
   const activeLocationOptions = useMemo(
     () =>
       (db.locations || [])
@@ -434,6 +452,31 @@ export function ProjectTransferPanel({
         })),
     [db.locations],
   );
+
+  const authorizedSourceLocationOptions = useMemo(
+    () =>
+      authorizedLocationsList
+        .filter((l) => l.activeStatus === 'Active')
+        .map((l) => ({
+          value: l.locationId,
+          label: formatLocationLabel(l),
+          sublabel: [l.locationType, l.city, l.state].filter(Boolean).join(' · '),
+        })),
+    [authorizedLocationsList],
+  );
+
+  useEffect(() => {
+    if (authorizedSourceLocationOptions.length === 1 && !sourceLocationId) {
+      setSourceLocationId(authorizedSourceLocationOptions[0].value);
+    } else if (
+      sourceLocationId &&
+      !authorizedSourceLocationOptions.some((opt) => opt.value === sourceLocationId)
+    ) {
+      setSourceLocationId(
+        authorizedSourceLocationOptions.length === 1 ? authorizedSourceLocationOptions[0].value : '',
+      );
+    }
+  }, [authorizedSourceLocationOptions, sourceLocationId]);
 
   const getLocationDisplay = useCallback(
     (locId?: string, locName?: string): string => {
@@ -1799,7 +1842,7 @@ export function ProjectTransferPanel({
                 id="trf-source-location"
                 label="Source Location"
                 placeholder="Select active source location..."
-                options={activeLocationOptions}
+                options={authorizedSourceLocationOptions}
                 value={sourceLocationId}
                 onChange={(val) => {
                   setSourceLocationId(val);
@@ -2018,8 +2061,17 @@ export function ProjectTransferPanel({
           </div>
         </section>
       )}
+      )}
 
       {/* Transfer Register */}
+      {!canViewTransfers ? (
+        <section className="rounded-2xl border border-amber-200 bg-amber-50 px-5 py-4 text-xs text-amber-900">
+          <p className="font-bold">Stock Transfer Register Hidden (Add-Only Mode)</p>
+          <p className="mt-1 text-amber-800">
+            You do not have <span className="font-semibold">Inter-Project Transfer View</span> permission. Existing transfers are hidden, but you can create new transfers above if enabled.
+          </p>
+        </section>
+      ) : (
       <section className="min-w-0 rounded-2xl border border-slate-200/90 bg-white p-5 space-y-4">
         <div className="flex flex-col gap-3">
           <div>
@@ -2085,7 +2137,7 @@ export function ProjectTransferPanel({
               options={[
                 { value: '', label: 'All Locations' },
                 { value: UNSPECIFIED_LOCATION_FILTER, label: UNSPECIFIED_LOCATION_LABEL },
-                ...(db.locations || []).map((l) => ({
+                ...authorizedLocationsList.map((l) => ({
                   value: l.locationId,
                   label: l.locationName,
                   keywords: `${l.locationId} ${l.locationCode || ''} ${l.locationName}`,
@@ -2377,13 +2429,16 @@ export function ProjectTransferPanel({
                           {(((status === 'Draft' ||
                             status === 'Pending Approval' ||
                             status === 'Approved') &&
+                            canAddTransfers &&
                             canRolePerformTransferAction(userRole, 'post')) ||
                             (status === 'Dispatched / In Transit' &&
+                              canEditTransfers &&
                               canRolePerformTransferAction(userRole, 'receive'))) && (
                             <div className="inline-flex flex-nowrap items-center justify-end gap-1">
                               {(status === 'Draft' ||
                                 status === 'Pending Approval' ||
                                 status === 'Approved') &&
+                                canAddTransfers &&
                                 canRolePerformTransferAction(userRole, 'post') && (
                                   <button
                                     type="button"
@@ -2397,6 +2452,7 @@ export function ProjectTransferPanel({
                                 )}
 
                               {status === 'Dispatched / In Transit' &&
+                                canEditTransfers &&
                                 canRolePerformTransferAction(userRole, 'receive') && (
                                   <button
                                     type="button"
@@ -2419,7 +2475,7 @@ export function ProjectTransferPanel({
                           )}
 
                           <div className="inline-flex flex-nowrap items-center justify-end gap-1">
-                            {canCreate && isTransferEditable(status) && (
+                            {canEditTransfers && isTransferEditable(status) && (
                               <button
                                 type="button"
                                 disabled={isBusy}
@@ -2432,9 +2488,10 @@ export function ProjectTransferPanel({
                               </button>
                             )}
 
-                            {(status === 'Draft' ||
-                              status === 'Pending Approval' ||
-                              status === 'Approved') &&
+                            {canDeleteTransfers &&
+                              (status === 'Draft' ||
+                                status === 'Pending Approval' ||
+                                status === 'Approved') &&
                               canRolePerformTransferAction(userRole, 'cancel') && (
                                 <button
                                   type="button"
@@ -2597,7 +2654,7 @@ export function ProjectTransferPanel({
                 <SearchableSelect
                   id="edit-trf-src-loc"
                   label="Source Location"
-                  options={activeLocationOptions}
+                  options={authorizedSourceLocationOptions}
                   value={editForm.sourceLocationId}
                   onChange={(val) =>
                     setEditForm((prev) => ({ ...prev, sourceLocationId: val }))

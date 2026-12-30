@@ -1,11 +1,13 @@
 import { useMemo, useState } from 'react';
 import { ExternalLink, FolderTree, Search } from 'lucide-react';
-import type { StockDatabase } from '../types/inventory';
+import type { OperatorIdentity, StockDatabase } from '../types/inventory';
 import { getSafeDocumentHref } from '../utils/outwardSheetSync';
+import { hasGranularPermission } from '../utils/userPermissions';
 import { SearchableSelect } from './SearchableSelect';
 
 interface DocumentRegisterViewProps {
   db: StockDatabase;
+  currentUser?: OperatorIdentity;
 }
 
 const DRIVE_FOLDERS = [
@@ -21,9 +23,10 @@ const DRIVE_FOLDERS = [
   'Stock Management/Backup/Daily Backup',
 ];
 
-export function DocumentRegisterView({ db }: DocumentRegisterViewProps) {
+export function DocumentRegisterView({ db, currentUser }: DocumentRegisterViewProps) {
   const [search, setSearch] = useState('');
   const [docType, setDocType] = useState('');
+  const canViewDocuments = !currentUser || hasGranularPermission(currentUser, 'documents.view');
 
   const projectMap = useMemo(
     () => new Map(db.projects.map((p) => [p.projectId, p.projectName])),
@@ -31,6 +34,7 @@ export function DocumentRegisterView({ db }: DocumentRegisterViewProps) {
   );
 
   const filtered = useMemo(() => {
+    if (!canViewDocuments) return [];
     const q = search.trim().toLowerCase();
     return db.documents.filter((d) => {
       if (docType && d.documentType !== docType) return false;
@@ -40,7 +44,18 @@ export function DocumentRegisterView({ db }: DocumentRegisterViewProps) {
         .toLowerCase()
         .includes(q);
     });
-  }, [db.documents, search, docType, projectMap]);
+  }, [canViewDocuments, db.documents, search, docType, projectMap]);
+
+  if (!canViewDocuments) {
+    return (
+      <div className="rounded-2xl border border-amber-200 bg-amber-50 p-6 text-sm text-amber-900">
+        <p className="font-bold">Access Restricted</p>
+        <p className="mt-1 text-xs text-amber-800">
+          You do not have <span className="font-semibold">Document Register View</span> permission. Contact an administrator if you need access.
+        </p>
+      </div>
+    );
+  }
 
   return (
     <div className="space-y-6">

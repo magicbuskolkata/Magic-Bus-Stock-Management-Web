@@ -24,11 +24,14 @@ import {
 } from 'lucide-react';
 import type {
   CanonicalUserRole,
+  GranularPermissionGroupKey,
+  GranularPermissionKey,
+  GranularPermissionRecord,
   OperatorIdentity,
-  PermissionModuleKey,
   StockDatabase,
   UserAccount,
   UserPermissionLevel,
+  UserPermissionsMigrationLog,
   UserRole,
 } from '../types/inventory';
 import { ApiError, apiRequest, fileToBase64, getGasSessionToken } from '../utils/apiClient';
@@ -36,14 +39,19 @@ import {
   ALL_LOCATIONS_VALUE,
   AUTH_ERROR_MESSAGES,
   CANONICAL_ROLES,
+  GRANULAR_PERMISSION_KEYS,
   PERMISSION_LEVELS,
-  PERMISSION_MODULES,
-  canUserManageUsers,
-  isAdminRole,
+  buildTemplatePermissionsForRole,
+  countActivePermissionAdmins,
+  createEmptyModulePermissions,
+  getGranularPermissionGroups,
+  hasGranularPermission,
   isOfficialMagicBusEmail,
+  normalizeModulePermissions,
   normalizeOfficialEmail,
   normalizePermissionLevel,
   normalizeUserRole,
+  summarizeUserPermissionCount,
 } from '../utils/userPermissions';
 import { SearchableSelect } from './SearchableSelect';
 import {
@@ -83,8 +91,10 @@ interface UserFormState {
   activeStatus: 'Active' | 'Inactive';
   department: string;
   remarks: string;
-  customModules: PermissionModuleKey[];
+  modulePermissions: GranularPermissionRecord;
 }
+
+const PERMISSION_GROUPS = getGranularPermissionGroups();
 
 function createDefaultForm(defaultLocation: string): UserFormState {
   return {
@@ -92,37 +102,65 @@ function createDefaultForm(defaultLocation: string): UserFormState {
     email: '',
     location: defaultLocation,
     role: 'Store Officer',
-    permission: 'Full Access',
+    permission: 'Custom',
     activeStatus: 'Active',
     department: '',
     remarks: '',
-    customModules: ['dashboard', 'inwards', 'outwards', 'reports'],
+    modulePermissions: createEmptyModulePermissions(),
   };
 }
 
 export function UsersManagementView({
   db,
-  userRole,
+  userRole: _userRole,
   currentUser,
   currentUserId,
   onRefresh,
   onNotify,
 }: UsersViewProps) {
-  const canManage = currentUser
-    ? canUserManageUsers(currentUser)
-    : isAdminRole(userRole);
+  const canManage = hasGranularPermission(currentUser, 'userPermissions.manage');
+  const canViewAudit = hasGranularPermission(currentUser, 'audit.view');
 
   const locationOptions = useMemo(() => {
-    const names = (db.locations || [])
-      .filter((loc) => loc.activeStatus !== 'Inactive')
-      .map((loc) => String(loc.locationName || loc.locationId || '').trim())
-      .filter(Boolean);
-    return Array.from(new Set(names)).sort((a, b) => a.localeCompare(b));
+    const map = new Map<string, { value: string; label: string }>();
+    for (const loc of db.locations || []) {
+      if (loc.activeStatus === 'Inactive') continue;
+      const id = String(loc.locationId || '').trim();
+      if (!id) continue;
+      const name = String(loc.locationName || '').trim();
+      map.set(id, { value: id, label: name ? `${id} — ${name}` : id });
+    }
+    return Array.from(map.values()).sort((a, b) => a.value.localeCompare(b.value));
   }, [db.locations]);
+
+  const locationLabelMap = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const loc of db.locations || []) {
+      const id = String(loc.locationId || '').trim();
+      const name = String(loc.locationName || '').trim();
+      if (id) map.set(id.toLowerCase(), name ? `${id} — ${name}` : id);
+    }
+    return map;
+  }, [db.locations]);
+
+  const formatUserLocationLabel = (raw?: string | null): string => {
+    const clean = String(raw || '').trim();
+    if (!clean) return '—';
+    if (clean.toLowerCase() === ALL_LOCATIONS_VALUE.toLowerCase() || clean.toLowerCase() === 'all') {
+      return ALL_LOCATIONS_VALUE;
+    }
+    return clean
+      .split(/[,;]+/)
+      .map((part) => part.trim())
+      .filter(Boolean)
+      .map((tok) => locationLabelMap.get(tok.toLowerCase()) || tok)
+      .join(', ');
+  };
 
   const filterLocationOptions = useMemo(() => {
     const fromUsers = db.users.map((u) => String(u.location || '').trim()).filter(Boolean);
-    return Array.from(new Set([ALL_LOCATIONS_VALUE, ...locationOptions, ...fromUsers])).sort(
+    const ids = locationOptions.map((o) => o.value);
+    return Array.from(new Set([ALL_LOCATIONS_VALUE, ...ids, ...fromUsers])).sort(
       (a, b) => {
         if (a === ALL_LOCATIONS_VALUE) return -1;
         if (b === ALL_LOCATIONS_VALUE) return 1;
@@ -139,13 +177,15 @@ export function UsersManagementView({
   const [modalOpen, setModalOpen] = useState(false);
   const [editingUser, setEditingUser] = useState<UserAccount | null>(null);
   const [form, setForm] = useState<UserFormState>(() =>
-    createDefaultForm(locationOptions[0] || ALL_LOCATIONS_VALUE),
+    createDefaultForm(locationOptions[0]?.value || ''),
   );
   const [formError, setFormError] = useState('');
   const [saving, setSaving] = useState(false);
 
   const [deleteTarget, setDeleteTarget] = useState<UserAccount | null>(null);
   const [deleting, setDeleting] = useState(false);
+  const [migrating, setMigrating] = useState(false);
+  const [migrationLog, setMigrationLog] = useState<UserPermissionsMigrationLog | null>(null);
 
   const kpiStats = useMemo(() => {
     const total = db.users.length;
@@ -177,7 +217,7 @@ export function UsersManagementView({
 
   const openAddModal = () => {
     setEditingUser(null);
-    setForm(createDefaultForm(locationOptions[0] || ''));
+    setForm(createDefaultForm(locationOptions[0]?.value || ''));
     setFormError('');
     setModalOpen(true);
   };
@@ -189,13 +229,13 @@ export function UsersManagementView({
     setForm({
       userName: u.userName || '',
       email: u.email || '',
-      location: u.location || (canonicalRole === 'Admin' && perm === 'Full Access' ? ALL_LOCATIONS_VALUE : locationOptions[0] || ''),
+      location: String(u.location || '').trim(),
       role: canonicalRole,
       permission: perm,
       activeStatus: u.activeStatus || 'Active',
       department: u.department || '',
       remarks: u.remarks || '',
-      customModules: Array.isArray(u.customModules) ? [...u.customModules] : [],
+      modulePermissions: normalizeModulePermissions(u.modulePermissions),
     });
     setFormError('');
     setModalOpen(true);
@@ -208,19 +248,76 @@ export function UsersManagementView({
     setFormError('');
   };
 
-  const toggleCustomModule = (moduleKey: PermissionModuleKey) => {
+  const togglePermissionFlag = (key: GranularPermissionKey) => {
+    setForm((prev) => ({
+      ...prev,
+      modulePermissions: {
+        ...prev.modulePermissions,
+        [key]: prev.modulePermissions[key] !== true,
+      },
+    }));
+  };
+
+  const setGroupPermissions = (groupKey: GranularPermissionGroupKey, value: boolean) => {
+    const grp = PERMISSION_GROUPS.find((g) => g.group === groupKey);
+    if (!grp) return;
     setForm((prev) => {
-      const exists = prev.customModules.includes(moduleKey);
-      return {
-        ...prev,
-        customModules: exists
-          ? prev.customModules.filter((m) => m !== moduleKey)
-          : [...prev.customModules, moduleKey],
-      };
+      const next = { ...prev.modulePermissions };
+      for (const mod of grp.modules) {
+        for (const f of mod.fields) {
+          next[f.key] = value;
+        }
+      }
+      return { ...prev, modulePermissions: next };
     });
   };
 
+  const setAllPermissions = (value: boolean) => {
+    const next = createEmptyModulePermissions();
+    for (const k of GRANULAR_PERMISSION_KEYS) {
+      next[k] = value;
+    }
+    setForm((prev) => ({ ...prev, modulePermissions: next }));
+  };
+
+  const handleApplyRoleTemplate = () => {
+    const template = buildTemplatePermissionsForRole(form.role, form.permission);
+    setForm((prev) => ({ ...prev, modulePermissions: template }));
+  };
+
+  const handleMigrateSheet = async () => {
+    setMigrating(true);
+    try {
+      const res = await apiRequest<{ ok?: boolean; migration?: UserPermissionsMigrationLog }>(
+        '/api/users/migrate-permissions',
+        { method: 'POST' },
+      );
+      if (res?.migration) {
+        setMigrationLog(res.migration);
+        onNotify(
+          'success',
+          res.migration.idempotentNoOp
+            ? 'User Permissions sheet is already up to date (all 76 columns verified).'
+            : `Migration complete: added ${res.migration.addedColumns.length} column(s), initialized ${res.migration.initializedCells} cell(s) to FALSE.`,
+        );
+      } else {
+        onNotify('success', 'User Permissions sheet verified.');
+      }
+      await onRefresh();
+    } catch (err) {
+      onNotify('error', (err as Error).message || 'Migration failed.');
+    } finally {
+      setMigrating(false);
+    }
+  };
+
   const canAssignAllLocations = form.role === 'Admin' && form.permission === 'Full Access';
+  const editingIsLastPermAdmin = Boolean(
+    editingUser &&
+      editingUser.activeStatus !== 'Inactive' &&
+      editingUser.modulePermissions?.['userPermissions.manage'] === true &&
+      countActivePermissionAdmins(db.users, [editingUser.userId]) === 0,
+  );
 
   const handleSaveUser = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -246,8 +343,14 @@ export function UsersManagementView({
       setFormError('Only Admin users with Full Access can be assigned "All Locations".');
       return;
     }
-    if (form.permission === 'Custom' && form.customModules.length === 0) {
-      setFormError('Select at least one module for Custom permissions.');
+    if (
+      editingIsLastPermAdmin &&
+      (form.activeStatus === 'Inactive' ||
+        form.modulePermissions['userPermissions.manage'] !== true)
+    ) {
+      setFormError(
+        'At least one active user with User Permissions Manage enabled must remain in the system.',
+      );
       return;
     }
 
@@ -260,8 +363,7 @@ export function UsersManagementView({
       activeStatus: form.activeStatus,
       department: form.department.trim(),
       remarks: form.remarks.trim(),
-      customModules:
-        form.permission === 'Custom' && form.role !== 'Viewer' ? form.customModules : [],
+      modulePermissions: normalizeModulePermissions(form.modulePermissions),
     };
 
     setSaving(true);
@@ -343,16 +445,48 @@ export function UsersManagementView({
           </p>
         </div>
         {canManage && (
-          <button
-            type="button"
-            onClick={openAddModal}
-            className="inline-flex h-9 items-center gap-2 rounded-lg bg-[#0B2E59] px-4 text-xs font-semibold text-white transition-colors hover:bg-[#12417A]"
-          >
-            <UserPlus className="h-4 w-4 text-[#F5B800]" />
-            <span>Add User</span>
-          </button>
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              disabled={migrating}
+              onClick={handleMigrateSheet}
+              className="inline-flex h-9 items-center gap-2 rounded-lg border border-[#D8E2EE] bg-white px-3.5 text-xs font-semibold text-[#0B2E59] transition-colors hover:bg-[#F4F7FB] disabled:opacity-50"
+            >
+              <RefreshCw className={`h-3.5 w-3.5 ${migrating ? 'animate-spin' : ''}`} />
+              <span>{migrating ? 'Checking Sheet...' : 'Migrate Sheet Columns'}</span>
+            </button>
+            <button
+              type="button"
+              onClick={openAddModal}
+              className="inline-flex h-9 items-center gap-2 rounded-lg bg-[#0B2E59] px-4 text-xs font-semibold text-white transition-colors hover:bg-[#12417A]"
+            >
+              <UserPlus className="h-4 w-4 text-[#F5B800]" />
+              <span>Add User Permission</span>
+            </button>
+          </div>
         )}
       </div>
+
+      {migrationLog && (
+        <div
+          role="status"
+          className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[#15803D]/30 bg-[#E7F5EC] px-4 py-2.5 text-xs text-[#0B2E59]"
+        >
+          <span>
+            <strong className="text-[#15803D]">Sheet Migration Status:</strong>{' '}
+            {migrationLog.idempotentNoOp
+              ? `All 76 columns verified in "${migrationLog.sheetName}". No changes needed (${migrationLog.existingRowsPreserved} row(s) preserved).`
+              : `Added ${migrationLog.addedColumns.length} missing column(s) to "${migrationLog.sheetName}", initialized ${migrationLog.initializedCells} blank boolean cell(s) to FALSE, and preserved ${migrationLog.existingRowsPreserved} existing row(s).`}
+          </span>
+          <button
+            type="button"
+            onClick={() => setMigrationLog(null)}
+            className="text-xs font-semibold text-[#0B2E59] underline"
+          >
+            Dismiss
+          </button>
+        </div>
+      )}
 
       {/* KPI Strip */}
       <div className="grid gap-4 sm:grid-cols-3">
@@ -491,19 +625,24 @@ export function UsersManagementView({
                       <td className="py-3 pr-3 whitespace-nowrap">
                         <span className="inline-flex items-center gap-1 text-[#0F2942]">
                           <MapPin className="h-3.5 w-3.5 text-[#5A6F87] shrink-0" />
-                          <span>{u.location || (canonicalRole === 'Admin' ? ALL_LOCATIONS_VALUE : '—')}</span>
+                          <span>{formatUserLocationLabel(u.location)}</span>
                         </span>
                       </td>
                       <td className="py-3 pr-3 font-medium text-[#0B2E59] whitespace-nowrap">
                         {canonicalRole}
                       </td>
                       <td className="py-3 pr-3 whitespace-nowrap">
-                        <span className="text-[#0F2942]">{perm}</span>
-                        {perm === 'Custom' && (
-                          <span className="ml-1 text-[10.5px] text-[#5A6F87]">
-                            ({(u.customModules || []).length} mod)
-                          </span>
-                        )}
+                        {(() => {
+                          const counts = summarizeUserPermissionCount(u.modulePermissions);
+                          return (
+                            <>
+                              <span className="font-semibold text-[#0B2E59] tabular-nums">
+                                {counts.granted}/{counts.total}
+                              </span>
+                              <span className="ml-1.5 text-[10.5px] text-[#5A6F87]">flags</span>
+                            </>
+                          );
+                        })()}
                       </td>
                       <td className="py-3 pr-3 whitespace-nowrap">
                         <span
@@ -589,7 +728,7 @@ export function UsersManagementView({
           aria-labelledby="user-modal-title"
           className="fixed inset-0 z-[1300] flex items-center justify-center bg-[#082B50]/60 p-4"
         >
-          <div className="max-h-[90vh] w-full max-w-xl overflow-y-auto rounded-2xl border border-[#D8E2EE] bg-white p-6 shadow-2xl">
+          <div className="max-h-[92vh] w-full max-w-4xl overflow-y-auto rounded-2xl border border-[#D8E2EE] bg-white p-6 shadow-2xl">
             <div className="flex items-center justify-between border-b border-[#D8E2EE] pb-3">
               <div className="flex items-center gap-2">
                 <UserPlus className="h-4 w-4 text-[#0B2E59]" />
@@ -666,7 +805,7 @@ export function UsersManagementView({
                         const allowAll = nextRole === 'Admin' && nextPerm === 'Full Access';
                         const nextLoc =
                           !allowAll && prev.location === ALL_LOCATIONS_VALUE
-                            ? locationOptions[0] || ''
+                            ? locationOptions[0]?.value || ''
                             : prev.location;
                         return { ...prev, role: nextRole, permission: nextPerm, location: nextLoc };
                       });
@@ -694,7 +833,7 @@ export function UsersManagementView({
                         const allowAll = prev.role === 'Admin' && nextPerm === 'Full Access';
                         const nextLoc =
                           !allowAll && prev.location === ALL_LOCATIONS_VALUE
-                            ? locationOptions[0] || ''
+                            ? locationOptions[0]?.value || ''
                             : prev.location;
                         return { ...prev, permission: nextPerm, location: nextLoc };
                       });
@@ -727,13 +866,13 @@ export function UsersManagementView({
                       <option value={ALL_LOCATIONS_VALUE}>{ALL_LOCATIONS_VALUE}</option>
                     )}
                     {locationOptions.map((loc) => (
-                      <option key={loc} value={loc}>
-                        {loc}
+                      <option key={loc.value} value={loc.value}>
+                        {loc.label}
                       </option>
                     ))}
                     {form.location &&
                       form.location !== ALL_LOCATIONS_VALUE &&
-                      !locationOptions.includes(form.location) && (
+                      !locationOptions.some((o) => o.value === form.location) && (
                         <option value={form.location}>{form.location}</option>
                       )}
                   </select>
@@ -757,37 +896,138 @@ export function UsersManagementView({
                 </div>
               </div>
 
-              {form.permission === 'Custom' && form.role !== 'Viewer' && (
-                <div className="rounded-xl border border-[#D8E2EE] bg-[#F4F7FB] p-3">
-                  <p className="mb-2 text-xs font-semibold text-[#0B2E59]">
-                    Custom Module Permissions *
-                  </p>
-                  <div className="grid gap-2 sm:grid-cols-2">
-                    {PERMISSION_MODULES.map((mod) => {
-                      const checked = form.customModules.includes(mod.key);
-                      return (
-                        <label
-                          key={mod.key}
-                          className="flex cursor-pointer items-start gap-2 rounded-lg border border-[#D8E2EE] bg-white px-2.5 py-2 text-xs hover:border-[#12417A]/50"
-                        >
-                          <input
-                            type="checkbox"
-                            checked={checked}
-                            onChange={() => toggleCustomModule(mod.key)}
-                            className="mt-0.5"
-                          />
-                          <span className="min-w-0">
-                            <span className="block font-semibold text-[#0F2942]">{mod.label}</span>
-                            <span className="block text-[10.5px] text-[#5A6F87]">
-                              {mod.description}
-                            </span>
-                          </span>
-                        </label>
-                      );
-                    })}
+              {/* Grouped Module-Wise CRUD Permission Matrix */}
+              <div className="space-y-3 rounded-xl border border-[#D8E2EE] bg-[#F4F7FB] p-4">
+                <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#D8E2EE] pb-3">
+                  <div>
+                    <p className="text-xs font-bold text-[#0B2E59]">
+                      Module-Wise CRUD Permission Matrix
+                    </p>
+                    <p className="text-[11px] text-[#5A6F87]">
+                      Every checkbox is strictly independent — Add does not grant View/Edit/Delete; Export is independent of View.{' '}
+                      <span className="font-semibold text-[#0B2E59] tabular-nums">
+                        ({summarizeUserPermissionCount(form.modulePermissions).granted}/{GRANULAR_PERMISSION_KEYS.length} enabled)
+                      </span>
+                    </p>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={handleApplyRoleTemplate}
+                      className="rounded-md border border-[#0B2E59]/25 bg-white px-2.5 py-1 text-[11px] font-semibold text-[#0B2E59] hover:bg-[#FEF6E0]"
+                    >
+                      Apply {form.role} Template
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setAllPermissions(true)}
+                      className="rounded-md border border-[#D8E2EE] bg-white px-2.5 py-1 text-[11px] font-medium text-[#0F2942] hover:bg-slate-100"
+                    >
+                      Select All
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setAllPermissions(false)}
+                      className="rounded-md border border-[#D8E2EE] bg-white px-2.5 py-1 text-[11px] font-medium text-[#DC2626] hover:bg-[#FDECEC]"
+                    >
+                      Clear All
+                    </button>
                   </div>
                 </div>
-              )}
+
+                {PERMISSION_GROUPS.map((grp) => (
+                  <div
+                    key={grp.group}
+                    className="rounded-lg border border-[#D8E2EE] bg-white p-3 space-y-2.5"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 pb-2">
+                      <div>
+                        <p className="text-xs font-bold text-[#0B2E59]">{grp.title}</p>
+                        <p className="text-[10.5px] text-[#5A6F87]">{grp.description}</p>
+                      </div>
+                      <div className="flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => setGroupPermissions(grp.group, true)}
+                          className="rounded border border-[#D8E2EE] bg-[#F4F7FB] px-2 py-0.5 text-[10.5px] font-semibold text-[#0B2E59] hover:bg-[#E2EBF6]"
+                        >
+                          Select All
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setGroupPermissions(grp.group, false)}
+                          className="rounded border border-[#D8E2EE] bg-white px-2 py-0.5 text-[10.5px] font-medium text-[#5A6F87] hover:bg-[#FDECEC] hover:text-[#DC2626]"
+                        >
+                          Clear All
+                        </button>
+                      </div>
+                    </div>
+
+                    <div className="divide-y divide-slate-100">
+                      {grp.modules.map((mod) => (
+                        <div
+                          key={mod.moduleKey}
+                          className="flex flex-wrap items-center justify-between gap-2 py-2 first:pt-0 last:pb-0"
+                        >
+                          <div className="min-w-[180px] flex-1">
+                            <p className="text-xs font-semibold text-[#0F2942]">
+                              {mod.moduleLabel}
+                            </p>
+                            {mod.description && (
+                              <p className="text-[10.5px] text-[#5A6F87]">{mod.description}</p>
+                            )}
+                          </div>
+                          <div className="flex flex-wrap items-center gap-3">
+                            {mod.fields.map((field) => {
+                              const checked = form.modulePermissions[field.key] === true;
+                              const isLockedLastAdminFlag =
+                                editingIsLastPermAdmin && field.key === 'userPermissions.manage';
+                              const actionLabel =
+                                field.action === 'view'
+                                  ? 'View'
+                                  : field.action === 'add'
+                                    ? 'Add'
+                                    : field.action === 'edit'
+                                      ? 'Edit'
+                                      : field.action === 'delete'
+                                        ? 'Delete'
+                                        : field.action === 'export'
+                                          ? 'Export'
+                                          : 'Manage';
+                              return (
+                                <label
+                                  key={field.key}
+                                  className={`inline-flex cursor-pointer items-center gap-1.5 rounded border px-2 py-1 text-[11px] font-medium transition-colors ${
+                                    checked
+                                      ? 'border-[#0B2E59]/40 bg-[#EFF5FC] text-[#0B2E59]'
+                                      : 'border-[#D8E2EE] bg-white text-[#5A6F87]'
+                                  } ${isLockedLastAdminFlag ? 'opacity-60 cursor-not-allowed' : ''}`}
+                                  title={field.columnHeader}
+                                >
+                                  <input
+                                    type="checkbox"
+                                    checked={checked}
+                                    disabled={isLockedLastAdminFlag}
+                                    onChange={() => togglePermissionFlag(field.key)}
+                                    aria-label={field.label}
+                                  />
+                                  <span>{actionLabel}</span>
+                                </label>
+                              );
+                            })}
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                ))}
+
+                {editingIsLastPermAdmin && (
+                  <p className="rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-[11px] text-amber-900">
+                    This is the last active user with <strong>User Permissions Manage</strong>. Deactivating or removing that permission is locked to prevent admin lockout.
+                  </p>
+                )}
+              </div>
 
               <div className="grid gap-3 sm:grid-cols-2">
                 <div>
@@ -882,6 +1122,7 @@ export function UsersManagementView({
       )}
 
       {/* Audit Trail */}
+      {canViewAudit && (
       <section className="rounded-2xl border border-[#D8E2EE] bg-white p-5">
         <h2 className="text-sm font-semibold text-[#0B2E59]">System Audit Trail</h2>
         <div className="mt-3 overflow-x-auto">
@@ -913,6 +1154,7 @@ export function UsersManagementView({
           </table>
         </div>
       </section>
+      )}
     </div>
   );
 }
@@ -937,12 +1179,13 @@ function downloadTextFile(filename: string, content: string) {
 
 export function SettingsView({
   db,
-  userRole,
-  currentUser: _currentUser,
+  userRole: _userRole,
+  currentUser,
   onRefresh,
   onNotify,
 }: SettingsViewProps) {
-  const isAdmin = isAdminRole(userRole);
+  const isAdmin = hasGranularPermission(currentUser, 'settings.manage');
+  const canManageBackups = hasGranularPermission(currentUser, 'backups.manage');
   const [settings, setSettings] = useState(() => ({
     ...db.settings,
     appsScriptWebAppUrl:
@@ -1737,7 +1980,7 @@ export function SettingsView({
                 Immutable timestamped snapshots — never overwrites live register during backup
               </p>
             </div>
-            {isAdmin && (
+            {canManageBackups && (
               <button
                 type="button"
                 onClick={handleCreateBackup}
@@ -1756,7 +1999,7 @@ export function SettingsView({
                   <th className="py-2 pr-2 font-medium">Backup File</th>
                   <th className="py-2 pr-2 font-medium">Records</th>
                   <th className="py-2 pr-2 font-medium">Status</th>
-                  {isAdmin && <th className="py-2 text-right font-medium">Restore</th>}
+                  {canManageBackups && <th className="py-2 text-right font-medium">Restore</th>}
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100">
@@ -1777,7 +2020,7 @@ export function SettingsView({
                       </td>
                       <td className="py-2 pr-2 font-mono tabular-nums">{b.totalRecords}</td>
                       <td className="py-2 pr-2 text-emerald-700">{b.status}</td>
-                      {isAdmin && (
+                      {canManageBackups && (
                         <td className="py-2 text-right">
                           <button
                             type="button"

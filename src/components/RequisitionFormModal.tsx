@@ -265,7 +265,7 @@ function RequisitionLetterSheet({ data }: { data: RequisitionFormData }) {
           <div className="border-b border-[#0B2E59]/30 bg-[#EEF3F9] px-3 py-1 text-center text-[10px] font-bold uppercase tracking-[0.08em] text-[#082B50]">
             Received Date &amp; Sign
           </div>
-          <div className="px-3 pb-1.5 pt-6 text-center text-[10px] text-[#334155]">
+          <div className="flex min-h-[96px] flex-col justify-end px-3 pb-2 pt-16 text-center text-[10px] text-[#334155] print:min-h-[84px] print:pt-14">
             {data.receivedDate ? (
               <span className="font-semibold text-[#0F2942]">Date: {data.receivedDate}</span>
             ) : (
@@ -277,7 +277,7 @@ function RequisitionLetterSheet({ data }: { data: RequisitionFormData }) {
           <div className="border-b border-[#0B2E59]/30 bg-[#EEF3F9] px-3 py-1 text-center text-[10px] font-bold uppercase tracking-[0.08em] text-[#082B50]">
             Dispatch Date &amp; Sign
           </div>
-          <div className="px-3 pb-1.5 pt-6 text-center text-[10px] text-[#334155]">
+          <div className="flex min-h-[96px] flex-col justify-end px-3 pb-2 pt-16 text-center text-[10px] text-[#334155] print:min-h-[84px] print:pt-14">
             {data.isDispatched && data.dispatchDate ? (
               <span className="font-semibold text-[#0F2942]">Date: {data.dispatchDate}</span>
             ) : (

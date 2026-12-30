@@ -10,7 +10,7 @@ import {
   Warehouse,
   X,
 } from 'lucide-react';
-import type { StockDatabase } from '../types/inventory';
+import type { OperatorIdentity, StockDatabase } from '../types/inventory';
 import { exportTableToExcel, exportTableToPdf } from '../utils/excelAndPdf';
 import {
   UNSPECIFIED_LOCATION_FILTER,
@@ -24,10 +24,12 @@ import {
 } from '../utils/locationStock';
 import { computeTotalsRow } from '../utils/reportBuilders';
 import { formatProjectLabel, type StockStatus } from '../utils/stockEngine';
+import { hasGranularPermission } from '../utils/userPermissions';
 import { SearchableSelect } from './SearchableSelect';
 
 interface LocationStockViewProps {
   db: StockDatabase;
+  currentUser?: OperatorIdentity;
 }
 
 function fmtQty(value: number | undefined): string {
@@ -45,7 +47,8 @@ function statusBadgeClasses(status: StockStatus): string {
   return 'bg-emerald-50 text-emerald-700 border-emerald-200';
 }
 
-export function LocationStockView({ db }: LocationStockViewProps) {
+export function LocationStockView({ db, currentUser }: LocationStockViewProps) {
+  const canExport = !currentUser || hasGranularPermission(currentUser, 'reports.export');
   const [viewMode, setViewMode] = useState<'detailed' | 'summary'>('detailed');
   const [financialYear, setFinancialYear] = useState('');
   const [dateFrom, setDateFrom] = useState('');
@@ -308,24 +311,26 @@ export function LocationStockView({ db }: LocationStockViewProps) {
             <span className="font-medium text-[#0F2942]">{UNSPECIFIED_LOCATION_LABEL}</span>.
           </p>
         </div>
-        <div className="flex shrink-0 flex-wrap items-center gap-2">
-          <button
-            type="button"
-            onClick={() => handleExport('excel')}
-            className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-[#D8E2EE] bg-white px-3 text-xs font-medium text-[#0F2942] hover:bg-[#F4F7FB] whitespace-nowrap"
-          >
-            <FileSpreadsheet className="h-3.5 w-3.5 text-[#15803D]" />
-            Export Excel
-          </button>
-          <button
-            type="button"
-            onClick={() => handleExport('pdf')}
-            className="inline-flex h-9 items-center gap-1.5 rounded-lg bg-[#0B2E59] px-3.5 text-xs font-semibold text-white hover:bg-[#0B2E59] whitespace-nowrap"
-          >
-            <Download className="h-3.5 w-3.5" />
-            Export PDF
-          </button>
-        </div>
+        {canExport && (
+          <div className="flex shrink-0 flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={() => handleExport('excel')}
+              className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-[#D8E2EE] bg-white px-3 text-xs font-medium text-[#0F2942] hover:bg-[#F4F7FB] whitespace-nowrap"
+            >
+              <FileSpreadsheet className="h-3.5 w-3.5 text-[#15803D]" />
+              Export Excel
+            </button>
+            <button
+              type="button"
+              onClick={() => handleExport('pdf')}
+              className="inline-flex h-9 items-center gap-1.5 rounded-lg bg-[#0B2E59] px-3.5 text-xs font-semibold text-white hover:bg-[#0B2E59] whitespace-nowrap"
+            >
+              <Download className="h-3.5 w-3.5" />
+              Export PDF
+            </button>
+          </div>
+        )}
       </div>
 
       {/* 6 KPI Cards */}
